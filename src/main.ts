@@ -45,6 +45,11 @@ interface ActionInputs {
   commitTimestamp: string
 }
 
+interface MadeCommit {
+  sha: string
+  files: string[]
+}
+
 interface CommitResult {
   committed: boolean
   sha: string
@@ -100,6 +105,30 @@ const safeRmdirSync = (dirPath: string): void => {
   }
 }
 
+/**
+ * Runs git and returns what it prints. The output is decoded in one piece: a
+ * character can be cut in two between the chunks that git writes.
+ */
+const readGit = async (
+  args: string[],
+  options: exec.ExecOptions = {}
+): Promise<{exitCode: number; stdout: string}> => {
+  const chunks: Buffer[] = []
+  const exitCode = await exec.exec('git', args, {
+    silent: true,
+    ...options,
+    listeners: {
+      stdout: (data: Buffer) => {
+        chunks.push(data)
+      }
+    }
+  })
+  return {exitCode, stdout: Buffer.concat(chunks).toString()}
+}
+
+const splitNul = (output: string): string[] =>
+  output.split('\0').filter(entry => entry.length > 0)
+
 let stopToken = ''
 
 /**
@@ -128,6 +157,7 @@ const warn = (message: string): void => {
 
 /**
  * Parses a file list separated by spaces or line breaks, with quote handling.
+ * Other blank characters, such as the nonbreaking space, belong to the names.
  * Tracks which character opened a quote so that e.g. an apostrophe
  * inside double quotes does not close the group.
  */
@@ -142,7 +172,7 @@ const parseFileList = (files: string): string[] => {
       quoteChar = char
     } else if (char === quoteChar) {
       quoteChar = null
-    } else if (/\s/.test(char) && quoteChar === null) {
+    } else if (' \t\r\n'.includes(char) && quoteChar === null) {
       if (current.length > 0) {
         fileList.push(current)
         current = ''
@@ -200,18 +230,30 @@ const buildTemplateVars = (
  * has no commits yet (e.g. a freshly initialized repo or an orphan branch).
  */
 const getHeadSha = async (): Promise<string> => {
-  let output = ''
-  const exitCode = await exec.exec('git', ['rev-parse', 'HEAD'], {
-    ignoreReturnCode: true,
-    silent: true,
-    listeners: {
-      stdout: (data: Buffer) => {
-        output += data.toString()
-      }
-    }
+  const {exitCode, stdout} = await readGit(['rev-parse', 'HEAD'], {
+    ignoreReturnCode: true
   })
-  return exitCode === 0 ? output.trim() : ''
+  return exitCode === 0 ? stdout.trim() : ''
 }
+
+/**
+ * Reads a boolean input: the forms of the YAML core schema that GitHub accepts,
+ * and nothing else. A typo in dry_run must never mean "really do it".
+ * An empty value is what a workflow passes when an expression has no value.
+ */
+const getBoolean = (name: string, whenEmpty = false): boolean => {
+  const value = core.getInput(name)
+  if (value === '') return whenEmpty
+  if (['true', 'True', 'TRUE'].includes(value)) return true
+  if (['false', 'False', 'FALSE'].includes(value)) return false
+  throw new Error(
+    `Invalid value for ${name}: "${value}". Use one of: true, True, TRUE, false, False, FALSE`
+  )
+}
+
+/** Reads a file list as is: core.getInput trims more than the separators. */
+const getFileList = (name: string): string =>
+  core.getInput(name, {trimWhitespace: false})
 
 const getInputs = (): ActionInputs => {
   let commitMessage = core.getInput('commit_message')
@@ -267,7 +309,7 @@ const getInputs = (): ActionInputs => {
     commitMessage = commitMessage.trim()
   }
 
-  const amend = core.getInput('amend') === 'true'
+  const amend = getBoolean('amend')
   if (amend && commits.length > 0) {
     throw new Error('amend cannot be used with the commits array')
   }
@@ -291,33 +333,33 @@ const getInputs = (): ActionInputs => {
   return {
     commitMessage,
     commitBody: core.getInput('commit_body'),
-    files: core.getInput('files') || '-A',
+    files: getFileList('files').trim() ? getFileList('files') : '-A',
     branch: core.getInput('branch'),
     authorName,
     authorEmail,
-    signCommit: core.getInput('sign_commit') === 'true',
+    signCommit: getBoolean('sign_commit'),
     gpgPrivateKey: core.getInput('gpg_private_key'),
     gpgPassphrase: core.getInput('gpg_passphrase'),
-    forcePush: core.getInput('force_push') === 'true',
-    skipIfNoChanges: core.getInput('skip_if_no_changes') === 'true',
-    skipHooks: core.getInput('skip_hooks') !== 'false',
+    forcePush: getBoolean('force_push'),
+    skipIfNoChanges: getBoolean('skip_if_no_changes'),
+    skipHooks: getBoolean('skip_hooks', true),
     workDir: core.getInput('work_dir') || undefined,
-    dryRun: core.getInput('dry_run') === 'true',
+    dryRun: getBoolean('dry_run'),
     tag: core.getInput('tag'),
     tagMessage: core.getInput('tag_message'),
-    createBranch: core.getInput('create_branch') === 'true',
-    createPr: core.getInput('create_pr') === 'true',
+    createBranch: getBoolean('create_branch'),
+    createPr: getBoolean('create_pr'),
     prTitle: core.getInput('pr_title'),
     prBaseBranch: core.getInput('pr_base_branch'),
     prBody: core.getInput('pr_body'),
     prLabels,
-    prDraft: core.getInput('pr_draft') === 'true',
+    prDraft: getBoolean('pr_draft'),
     token: core.getInput('token'),
     commits,
     amend,
-    retryOnConflict: core.getInput('retry_on_conflict') === 'true',
+    retryOnConflict: getBoolean('retry_on_conflict'),
     maxRetries: Math.max(1, isNaN(maxRetriesInput) ? 3 : maxRetriesInput),
-    excludeFiles: core.getInput('exclude_files'),
+    excludeFiles: getFileList('exclude_files'),
     pathspecFromFile: core.getInput('pathspec_from_file'),
     commitTimestamp: core.getInput('commit_timestamp')
   }
@@ -447,13 +489,14 @@ const hasChanges = async (
   // Stage files
   if (pathspecFromFile) {
     await exec.exec('git', ['add', '--pathspec-from-file', pathspecFromFile])
-  } else if (files === '-A') {
+  } else if (isEverything(files)) {
     await exec.exec('git', ['add', '-A'])
   } else {
     const fileList = parseFileList(files)
     for (const file of fileList) {
       if (file.length > 0) {
-        await exec.exec('git', ['add', file])
+        // --: a file can be called "--all"
+        await exec.exec('git', ['add', '--', file])
       }
     }
   }
@@ -477,44 +520,123 @@ const hasChanges = async (
   const exitCode = await exec.exec('git', ['diff', '--cached', '--quiet'], {
     ignoreReturnCode: true
   })
+  if (exitCode > 1) {
+    throw new Error(`git diff failed with exit code ${exitCode}`)
+  }
 
   return exitCode !== 0
+}
+
+const isEverything = (files: string): boolean => files.trim() === '-A'
+
+const gitPath = async (name: string): Promise<string> =>
+  (await readGit(['rev-parse', '--git-path', name])).stdout.replace(
+    /\r?\n$/,
+    ''
+  )
+
+/**
+ * Runs an operation on a copy of the index, which is thrown away: what was
+ * staged before the action stays staged, and nothing else is.
+ * @param selection - Start from HEAD, so that the copy only gets the selected
+ *   files, and not what an earlier step staged
+ */
+const withTemporaryIndex = async <T>(
+  selection: boolean,
+  operation: () => Promise<T>
+): Promise<T> => {
+  const index = await gitPath('index')
+  const hasHead = (await getHeadSha()) !== ''
+  // The files staged during a merge are the merge: they belong to its commit
+  let isMerging = false
+  for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+    if (fs.existsSync(await gitPath(name))) isMerging = true
+  }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'commit-push-'))
+  const previous = process.env.GIT_INDEX_FILE
+  try {
+    const copy = path.join(directory, 'index')
+    if (fs.existsSync(index) && (hasHead || !selection)) {
+      fs.copyFileSync(index, copy)
+    }
+    process.env.GIT_INDEX_FILE = copy
+    if (selection && hasHead && !isMerging) {
+      await exec.exec('git', ['reset', '-q', 'HEAD', '--', ':/'], {
+        silent: true
+      })
+    }
+    return await operation()
+  } finally {
+    if (previous === undefined) delete process.env.GIT_INDEX_FILE
+    else process.env.GIT_INDEX_FILE = previous
+    fs.rmSync(directory, {recursive: true, force: true})
+  }
+}
+
+/** Gives the index the committed version of the files of the last commit. */
+const updateIndexFromCommit = async (parent: string): Promise<void> => {
+  const {stdout} = await readGit(
+    parent
+      ? ['diff', '--no-renames', '--name-only', '-z', parent, 'HEAD']
+      : ['ls-tree', '-r', '--name-only', '--full-tree', '-z', 'HEAD']
+  )
+  const files = splitNul(stdout)
+  for (let i = 0; i < files.length; i += 200) {
+    await exec.exec(
+      'git',
+      [
+        'reset',
+        '-q',
+        'HEAD',
+        '--',
+        ...files.slice(i, i + 200).map(file => `:(top,literal)${file}`)
+      ],
+      {silent: true}
+    )
+  }
 }
 
 /**
  * Reads the checked-out branch. Returns an empty string on a detached HEAD.
  */
-const getCurrentBranch = async (): Promise<string> => {
-  let output = ''
-  await exec.exec('git', ['branch', '--show-current'], {
-    ignoreReturnCode: true,
-    silent: true,
-    listeners: {
-      stdout: (data: Buffer) => {
-        output += data.toString()
-      }
-    }
-  })
-  return output.trim()
-}
+const getCurrentBranch = async (): Promise<string> =>
+  (
+    await readGit(['branch', '--show-current'], {ignoreReturnCode: true})
+  ).stdout.trim()
 
 /**
- * Whether the event is a pull request whose branch lives in another
- * repository: its name means nothing in this one.
+ * Refuses to push when the event is a pull request whose branch lives in
+ * another repository: its name means nothing in this one, and the code of the
+ * fork must not land here by default. Also refuses when it cannot be known.
  */
-const isForkPullRequest = (): boolean => {
-  if (!process.env.GITHUB_EVENT_PATH) return false
+const refuseForkPullRequest = (targetBranch: string): void => {
+  const hint = 'Use the "branch" input to push to a branch of this repository.'
+  let event: {pull_request?: {head?: {repo?: {full_name?: string} | null}}} = {}
   try {
-    const event = JSON.parse(
-      fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf-8')
-    ) as {pull_request?: {head?: {repo?: {full_name?: string} | null}}}
-    const head = event.pull_request?.head
-    return (
-      head !== undefined &&
-      head.repo?.full_name !== process.env.GITHUB_REPOSITORY
-    )
+    event = JSON.parse(
+      fs.readFileSync(process.env.GITHUB_EVENT_PATH || '', 'utf-8')
+    ) as typeof event
   } catch {
-    return false
+    // Only a problem for a pull request, see below
+  }
+
+  const isPullRequest =
+    Boolean(process.env.GITHUB_HEAD_REF) ||
+    (process.env.GITHUB_EVENT_NAME ?? '').startsWith('pull_request')
+  if (isPullRequest && !event?.pull_request?.head) {
+    throw new Error(
+      `Cannot push to "${targetBranch}": the event file does not say whether this pull request comes from a fork. ${hint}`
+    )
+  }
+
+  const pullRequest = event?.pull_request
+  if (
+    pullRequest &&
+    pullRequest.head?.repo?.full_name !== process.env.GITHUB_REPOSITORY
+  ) {
+    throw new Error(
+      `Cannot push to "${targetBranch}": this pull request comes from a fork, not from ${process.env.GITHUB_REPOSITORY}. ${hint}`
+    )
   }
 }
 
@@ -545,7 +667,47 @@ const resolveBranch = (inputBranch: string, currentBranch = ''): string => {
   return 'main'
 }
 
+/**
+ * The full name of the ref to push to. With the short one, git would move a tag
+ * that has the name of the branch.
+ */
+const resolveTargetRef = (
+  inputBranch: string,
+  currentBranch: string,
+  targetBranch: string
+): string => {
+  if (inputBranch) {
+    return targetBranch.startsWith('refs/')
+      ? targetBranch
+      : `refs/heads/${targetBranch}`
+  }
+  const isTagEvent =
+    !currentBranch &&
+    !process.env.GITHUB_HEAD_REF &&
+    (process.env.GITHUB_REF || '').startsWith('refs/tags/')
+  return `refs/${isTagEvent ? 'tags' : 'heads'}/${targetBranch}`
+}
+
 const performCommit = async (
+  options: PerformCommitOptions
+): Promise<CommitResult> => {
+  const selection =
+    options.pathspecFromFile !== '' || !isEverything(options.files)
+
+  if (options.dryRun) {
+    return withTemporaryIndex(selection, async () => stageAndCommit(options))
+  }
+  if (!selection) return stageAndCommit(options)
+
+  const parent = await getHeadSha()
+  const result = await withTemporaryIndex(selection, async () =>
+    stageAndCommit(options)
+  )
+  if (result.committed) await updateIndexFromCommit(parent)
+  return result
+}
+
+const stageAndCommit = async (
   options: PerformCommitOptions
 ): Promise<CommitResult> => {
   const {
@@ -580,34 +742,22 @@ const performCommit = async (
   }
 
   // Capture list of changed files before commit
-  let changedFilesOutput = ''
   // -z: without it git quotes and escapes non-ASCII names
-  await exec.exec('git', ['diff', '--cached', '--name-only', '-z'], {
-    silent: true,
-    listeners: {
-      stdout: (data: Buffer) => {
-        changedFilesOutput += data.toString()
-      }
-    }
-  })
-  const changedFiles = changedFilesOutput.split('\0').filter(f => f.length > 0)
+  const changedFiles = splitNul(
+    (await readGit(['diff', '--cached', '--name-only', '-z'])).stdout
+  )
 
   if (dryRun) {
-    let stagedFiles = ''
-    await exec.exec('git', ['diff', '--cached', '--name-status'], {
-      listeners: {
-        stdout: (data: Buffer) => {
-          stagedFiles += data.toString()
-        }
-      }
-    })
+    const {stdout: stagedFiles} = await readGit(
+      ['diff', '--cached', '--name-status'],
+      {silent: false}
+    )
     core.info(`[DRY RUN] Would commit with message: "${message}"`)
     if (stagedFiles) {
       core.info(`[DRY RUN] Staged files:\n${stagedFiles.trim()}`)
     } else {
       core.info('[DRY RUN] No files staged (would be an empty commit)')
     }
-    await exec.exec('git', ['reset'], {ignoreReturnCode: true})
     return {committed: false, sha: '', changedFiles: []}
   }
 
@@ -650,17 +800,11 @@ const performCommit = async (
   }
 
   if (amend && changedFiles.length === 0) {
-    let amendedFilesOutput = ''
-    await exec.exec('git', ['show', '--name-only', '--format=', '-z', 'HEAD'], {
-      silent: true,
-      listeners: {
-        stdout: (data: Buffer) => {
-          amendedFilesOutput += data.toString()
-        }
-      }
-    })
     changedFiles.push(
-      ...amendedFilesOutput.split('\0').filter(f => f.length > 0)
+      ...splitNul(
+        (await readGit(['show', '--name-only', '--format=', '-z', 'HEAD']))
+          .stdout
+      )
     )
   }
 
@@ -698,35 +842,169 @@ const findOpenPullRequest = async (
   return ((await response.json()) as PullRequest[])[0]
 }
 
-/**
- * Makes git ignore the credentials left by actions/checkout for this host:
- * they are sent as a header that wins over the token of the remote URL.
- */
-const ignoreCheckoutCredentials = (serverUrl: string): void => {
+/** Checks owner/repo: it goes into the URL of the remote and of the API. */
+const getRepository = (): string => {
+  const repository = process.env.GITHUB_REPOSITORY || ''
+  if (
+    !/^[\w.-]+\/[\w.-]+$/.test(repository) ||
+    repository.split('/').some(part => part === '.' || part === '..')
+  ) {
+    throw new Error(`Invalid GITHUB_REPOSITORY: "${repository}"`)
+  }
+  return repository
+}
+
+const addGitConfig = (key: string, value: string): void => {
   const count = parseInt(process.env.GIT_CONFIG_COUNT || '0', 10) || 0
-  process.env[`GIT_CONFIG_KEY_${count}`] = `http.${serverUrl}/.extraheader`
-  process.env[`GIT_CONFIG_VALUE_${count}`] = ''
+  process.env[`GIT_CONFIG_KEY_${count}`] = key
+  process.env[`GIT_CONFIG_VALUE_${count}`] = value
   process.env.GIT_CONFIG_COUNT = String(count + 1)
 }
 
 /**
- * Lists the commits of this run that are on top of the fetched branch, after
- * a rebase gave them new SHAs or dropped those already present upstream.
+ * Makes git push to the repository with the token, and returns the function
+ * that puts the remote back as it was.
+ *
+ * The token goes to git in the environment, as the header actions/checkout
+ * uses: it is never in an argument, which ps shows, nor in .git/config.
  */
-const getRebasedShas = async (max: number): Promise<string[]> => {
-  let output = ''
-  await exec.exec('git', ['rev-list', '--reverse', 'FETCH_HEAD..HEAD'], {
-    silent: true,
-    listeners: {
-      stdout: (data: Buffer) => {
-        output += data.toString()
-      }
-    }
+const useToken = async (token: string): Promise<() => Promise<void>> => {
+  const repository = getRepository()
+  const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
+  const url = new URL(`${serverUrl}/${repository}.git`)
+  // With a user name, the insteadOf rules of the runner for the plain URL, to
+  // SSH for example, do not apply
+  url.username = 'x-access-token'
+  const header = `http.${serverUrl}/.extraheader`
+
+  // Empty first: it drops the credentials left by actions/checkout, which are
+  // sent as a header too and would win
+  addGitConfig(header, '')
+
+  const [, major, minor] =
+    /(\d+)\.(\d+)/.exec((await readGit(['--version'])).stdout) ?? []
+  if (Number(major) < 2 || (Number(major) === 2 && Number(minor) < 31)) {
+    // This git does not read its configuration in the environment
+    url.password = token
+  } else {
+    const credentials = Buffer.from(`x-access-token:${token}`).toString(
+      'base64'
+    )
+    core.setSecret(credentials)
+    addGitConfig(header, `AUTHORIZATION: basic ${credentials}`)
+  }
+
+  const {exitCode, stdout} = await readGit(
+    ['config', '--local', '--get', 'remote.origin.url'],
+    {ignoreReturnCode: true}
+  )
+  await exec.exec('git', ['remote', 'set-url', 'origin', url.href], {
+    silent: true
   })
-  return output
-    .split('\n')
-    .filter(sha => sha.length > 0)
-    .slice(-max)
+
+  return async () => {
+    await exec.exec(
+      'git',
+      exitCode === 0 && stdout.trim()
+        ? ['remote', 'set-url', 'origin', stdout.trim()]
+        : ['config', '--local', '--unset-all', 'remote.origin.url'],
+      {ignoreReturnCode: true, silent: true}
+    )
+  }
+}
+
+/** What a rebase keeps of a commit, and the files that it changes. */
+const describeCommit = async (
+  sha: string
+): Promise<{identity: string; files: string[]}> => {
+  const identity = await readGit([
+    'show',
+    '-s',
+    '--format=%an%x00%ae%x00%ad%x00%B',
+    '--date=raw',
+    sha
+  ])
+  const files = await readGit([
+    'show',
+    '--no-renames',
+    '--name-only',
+    '--format=',
+    '-z',
+    sha
+  ])
+  return {identity: identity.stdout, files: splitNul(files.stdout)}
+}
+
+/**
+ * Finds the commits of this run on top of the fetched branch, after a rebase
+ * gave them new SHAs or dropped those already present upstream. The branch may
+ * also have older commits that were not pushed: those are not ours.
+ */
+const getRebasedCommits = async (
+  commits: MadeCommit[]
+): Promise<MadeCommit[]> => {
+  const {stdout} = await readGit(['rev-list', '--reverse', 'FETCH_HEAD..HEAD'])
+  const before = await Promise.all(
+    commits.map(async ({sha}) => describeCommit(sha))
+  )
+  const rebased: MadeCommit[] = []
+  let last = commits.length - 1
+  // Ours are the last ones, in the same order
+  for (const sha of stdout.split('\n').filter(Boolean).reverse()) {
+    const after = await describeCommit(sha)
+    while (
+      last >= 0 &&
+      (before[last].identity !== after.identity ||
+        !after.files.every(file => before[last].files.includes(file)))
+    ) {
+      last--
+    }
+    if (last < 0) break
+    rebased.unshift({sha, files: commits[last].files})
+    last--
+  }
+  return rebased
+}
+
+/**
+ * Rebases on the remote branch. The modified files that are not part of the
+ * commit are set aside meanwhile; git reports a success when they conflict with
+ * the new files, and leaves the conflict markers. Put everything back then.
+ */
+const rebaseOnRemote = async (targetRef: string): Promise<void> => {
+  const head = await getHeadSha()
+  const readStash = async (): Promise<string> =>
+    (
+      await readGit(['rev-parse', '--verify', '--quiet', 'refs/stash'], {
+        ignoreReturnCode: true
+      })
+    ).stdout
+  const stash = await readStash()
+
+  const rebaseExit = await exec.exec(
+    'git',
+    ['pull', '--rebase', '--autostash', 'origin', targetRef],
+    {ignoreReturnCode: true}
+  )
+  if (rebaseExit !== 0) {
+    await exec.exec('git', ['rebase', '--abort'], {ignoreReturnCode: true})
+    throw new Error(
+      'Push failed: rebase conflict encountered during retry. Manual intervention required.'
+    )
+  }
+
+  if ((await readStash()) !== stash) {
+    await exec.exec('git', ['reset', '-q', '--hard', head])
+    const pop = await exec.exec('git', ['stash', 'pop', '--index'], {
+      ignoreReturnCode: true
+    })
+    throw new Error(
+      'Push failed: the modified files that are not part of the commit conflict with the remote changes. ' +
+        (pop === 0
+          ? 'They were put back as they were and nothing was pushed.'
+          : 'They are in the git stash and nothing was pushed.')
+    )
+  }
 }
 
 const setNoCommitOutputs = (): void => {
@@ -737,21 +1015,20 @@ const setNoCommitOutputs = (): void => {
   core.setOutput('changed_files', '[]')
 }
 
-const createPullRequest = async (
+/**
+ * Finds the base branch of the pull request, and refuses the one that is also
+ * the head. To call before the push, which would publish on the base branch.
+ */
+const resolvePullRequestBase = async (
   token: string,
-  title: string,
-  body: string,
   head: string,
-  base: string,
-  draft: boolean,
-  labels: string[]
-): Promise<{url: string; number: number}> => {
-  const repository = process.env.GITHUB_REPOSITORY || ''
+  base: string
+): Promise<string> => {
   const apiUrl = process.env.GITHUB_API_URL || 'https://api.github.com'
 
-  let prBase = base
+  let prBase = base.replace(/^refs\/heads\//, '')
   if (!prBase) {
-    const repoResponse = await fetch(`${apiUrl}/repos/${repository}`, {
+    const repoResponse = await fetch(`${apiUrl}/repos/${getRepository()}`, {
       headers: {
         Authorization: `token ${token}`,
         Accept: 'application/vnd.github.v3+json',
@@ -775,6 +1052,20 @@ const createPullRequest = async (
         'Use the "branch" input to push to a different branch than the base.'
     )
   }
+  return prBase
+}
+
+const createPullRequest = async (
+  token: string,
+  title: string,
+  body: string,
+  head: string,
+  prBase: string,
+  draft: boolean,
+  labels: string[]
+): Promise<{url: string; number: number}> => {
+  const repository = getRepository()
+  const apiUrl = process.env.GITHUB_API_URL || 'https://api.github.com'
 
   const prPayload: Record<string, unknown> = {
     title,
@@ -844,7 +1135,7 @@ const createPullRequest = async (
 }
 
 const run = async (): Promise<void> => {
-  let originalRemoteUrl = ''
+  let restoreRemote: (() => Promise<void>) | undefined
   try {
     const inputs = getInputs()
     for (const secret of [
@@ -872,65 +1163,41 @@ const run = async (): Promise<void> => {
       process.chdir(inputs.workDir)
     }
 
-    // Configure git user with --local to avoid polluting shared runners
-    await exec.exec('git', [
-      'config',
-      '--local',
-      'user.name',
-      inputs.authorName
-    ])
-    await exec.exec('git', [
-      'config',
-      '--local',
-      'user.email',
-      inputs.authorEmail
-    ])
-
-    // Configure token-based authentication if provided
-    if (inputs.token) {
-      const repository = process.env.GITHUB_REPOSITORY || ''
-      const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
-      const host = new URL(serverUrl).host
-      ignoreCheckoutCredentials(serverUrl)
-      await exec.exec(
-        'git',
-        ['config', '--local', '--get', 'remote.origin.url'],
-        {
-          ignoreReturnCode: true,
-          silent: true,
-          listeners: {
-            stdout: (data: Buffer) => {
-              originalRemoteUrl += data.toString()
-            }
-          }
-        }
-      )
-      originalRemoteUrl = originalRemoteUrl.trim()
-      await exec.exec(
-        'git',
-        [
-          'remote',
-          'set-url',
-          'origin',
-          `https://x-access-token:${inputs.token}@${host}/${repository}.git`
-        ],
-        {silent: true}
-      )
+    if (inputs.signCommit && !inputs.gpgPrivateKey) {
+      throw new Error('GPG private key is required when sign_commit is enabled')
     }
 
-    // Setup GPG signing if enabled
-    if (inputs.signCommit) {
-      if (!inputs.gpgPrivateKey) {
-        throw new Error(
-          'GPG private key is required when sign_commit is enabled'
-        )
+    // A dry run commits and pushes nothing: it needs none of these settings
+    if (!inputs.dryRun) {
+      // Configure git user with --local to avoid polluting shared runners
+      await exec.exec('git', [
+        'config',
+        '--local',
+        'user.name',
+        inputs.authorName
+      ])
+      await exec.exec('git', [
+        'config',
+        '--local',
+        'user.email',
+        inputs.authorEmail
+      ])
+
+      if (inputs.token) restoreRemote = await useToken(inputs.token)
+
+      if (inputs.signCommit) {
+        await setupGpg(inputs.gpgPrivateKey, inputs.gpgPassphrase)
+        core.info('GPG signing enabled')
       }
-      await setupGpg(inputs.gpgPrivateKey, inputs.gpgPassphrase)
-      core.info('GPG signing enabled')
     }
 
     const currentBranch = inputs.branch ? '' : await getCurrentBranch()
     const targetBranch = resolveBranch(inputs.branch, currentBranch)
+    const targetRef = resolveTargetRef(
+      inputs.branch,
+      currentBranch,
+      targetBranch
+    )
 
     // Build commit options shared across single/multi mode
     const baseCommitOpts = {
@@ -946,9 +1213,7 @@ const run = async (): Promise<void> => {
     }
 
     // Perform commits
-    let lastResult: CommitResult = {committed: false, sha: '', changedFiles: []}
-    let allShas: string[] = []
-    const allChangedFiles: string[] = []
+    let commits: MadeCommit[] = []
 
     if (inputs.commits.length > 0) {
       core.info(`Processing ${inputs.commits.length} commits...`)
@@ -964,28 +1229,23 @@ const run = async (): Promise<void> => {
           files: commit.files
         })
         if (result.committed) {
-          allShas.push(result.sha)
-          allChangedFiles.push(...result.changedFiles)
-          lastResult = result
+          commits.push({sha: result.sha, files: result.changedFiles})
         }
       }
     } else {
       core.info(`Commit message: ${inputs.commitMessage}`)
       core.info(`Files to add: ${inputs.files}`)
       const templateVars = buildTemplateVars(targetBranch, await getHeadSha())
-      lastResult = await performCommit({
+      const result = await performCommit({
         ...baseCommitOpts,
         message: expandTemplateVars(inputs.commitMessage, templateVars),
         body: expandTemplateVars(inputs.commitBody, templateVars),
         files: inputs.files
       })
-      if (lastResult.committed) {
-        allShas.push(lastResult.sha)
-        allChangedFiles.push(...lastResult.changedFiles)
+      if (result.committed) {
+        commits.push({sha: result.sha, files: result.changedFiles})
       }
     }
-
-    const uniqueChangedFiles = [...new Set(allChangedFiles)]
 
     // Dry run: skip push, tag, PR
     if (inputs.dryRun) {
@@ -995,22 +1255,37 @@ const run = async (): Promise<void> => {
     }
 
     // Nothing committed: skip push, tag, PR
-    if (allShas.length === 0) {
+    if (commits.length === 0) {
       core.info('No commits were made.')
       setNoCommitOutputs()
       return
     }
 
+    if (!inputs.branch) refuseForkPullRequest(targetBranch)
+
+    const prBase = inputs.createPr
+      ? await resolvePullRequestBase(
+          inputs.token,
+          targetBranch,
+          inputs.prBaseBranch
+        )
+      : ''
+
     if (
-      !inputs.branch &&
-      !currentBranch &&
-      targetBranch === process.env.GITHUB_HEAD_REF &&
-      isForkPullRequest()
+      !inputs.createBranch &&
+      targetRef.startsWith('refs/heads/') &&
+      !(await getCurrentBranch())
     ) {
-      throw new Error(
-        `Cannot push: "${targetBranch}" is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}. ` +
-          'Use the "branch" input to push to a branch of this repository.'
+      // From a detached HEAD, only create_branch creates a branch
+      const {exitCode} = await readGit(
+        ['ls-remote', '--exit-code', 'origin', targetRef],
+        {ignoreReturnCode: true}
       )
+      if (exitCode === 2) {
+        throw new Error(
+          `Branch "${targetBranch}" does not exist on the remote. Set create_branch to true to create it.`
+        )
+      }
     }
 
     // Push (with optional retry on conflict)
@@ -1019,11 +1294,7 @@ const run = async (): Promise<void> => {
     if (inputs.forcePush) {
       pushArgs.push('-f')
     }
-    if (inputs.createBranch) {
-      pushArgs.push('-u', 'origin', `HEAD:refs/heads/${targetBranch}`)
-    } else {
-      pushArgs.push('-u', 'origin', `HEAD:${targetBranch}`)
-    }
+    pushArgs.push('-u', 'origin', `HEAD:${targetRef}`)
 
     if (inputs.retryOnConflict && !inputs.forcePush) {
       // max_retries counts retries after the initial attempt
@@ -1041,21 +1312,8 @@ const run = async (): Promise<void> => {
           warn(
             `Push failed (attempt ${attempt}/${maxAttempts}), pulling with rebase and retrying...`
           )
-          const rebaseExit = await exec.exec(
-            'git',
-            // --autostash: files left out of the commit may be modified
-            ['pull', '--rebase', '--autostash', 'origin', targetBranch],
-            {ignoreReturnCode: true}
-          )
-          if (rebaseExit !== 0) {
-            await exec.exec('git', ['rebase', '--abort'], {
-              ignoreReturnCode: true
-            })
-            throw new Error(
-              'Push failed: rebase conflict encountered during retry. Manual intervention required.'
-            )
-          }
-          allShas = await getRebasedShas(allShas.length)
+          await rebaseOnRemote(targetRef)
+          commits = await getRebasedCommits(commits)
         }
       }
       if (!pushSuccess) {
@@ -1065,13 +1323,15 @@ const run = async (): Promise<void> => {
       await exec.exec('git', pushArgs)
     }
 
-    if (allShas.length === 0) {
+    if (commits.length === 0) {
       core.info('The remote branch already had these changes.')
       setNoCommitOutputs()
       return
     }
 
     // Set outputs
+    const allShas = commits.map(({sha}) => sha)
+    const uniqueChangedFiles = [...new Set(commits.flatMap(c => c.files))]
     const lastSha = allShas[allShas.length - 1]
     const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
     const repository = process.env.GITHUB_REPOSITORY || ''
@@ -1121,7 +1381,7 @@ const run = async (): Promise<void> => {
         prTitle,
         prBody,
         targetBranch,
-        inputs.prBaseBranch,
+        prBase,
         inputs.prDraft,
         inputs.prLabels
       )
@@ -1167,14 +1427,7 @@ const run = async (): Promise<void> => {
     core.setFailed(error.message)
   } finally {
     resumeWorkflowCommands()
-    if (originalRemoteUrl) {
-      // Do not leave the token in .git/config
-      await exec.exec(
-        'git',
-        ['remote', 'set-url', 'origin', originalRemoteUrl],
-        {ignoreReturnCode: true, silent: true}
-      )
-    }
+    if (restoreRemote) await restoreRemote()
   }
 }
 
@@ -1186,6 +1439,8 @@ export {
   parseFileList,
   isValidBase64,
   resolveBranch,
+  resolveTargetRef,
+  resolvePullRequestBase,
   getHeadSha,
   performCommit,
   createPullRequest,
