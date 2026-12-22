@@ -43,6 +43,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.buildTemplateVars = exports.expandTemplateVars = exports.createPullRequest = exports.performCommit = exports.getHeadSha = exports.resolveBranch = exports.isValidBase64 = exports.parseFileList = exports.hasChanges = exports.setupGpg = exports.getInputs = exports.run = void 0;
 const core = __importStar(__nccwpck_require__(3841));
 const exec = __importStar(__nccwpck_require__(2922));
+const crypto_1 = __nccwpck_require__(6982);
 const fs = __importStar(__nccwpck_require__(9896));
 const os = __importStar(__nccwpck_require__(857));
 const path = __importStar(__nccwpck_require__(6928));
@@ -82,13 +83,31 @@ const safeRmdirSync = (dirPath) => {
         // Ignore errors during cleanup
     }
 };
-const safeMkdirSync = (dirPath, mode) => {
-    if (!fs.existsSync(dirPath)) {
-        fs.mkdirSync(dirPath, { mode, recursive: true });
+let stopToken = '';
+/**
+ * Turns workflow commands off: commit messages, file names and git output are
+ * logged as is, and a line such as "::set-output ...::" must stay plain text.
+ */
+const stopWorkflowCommands = () => {
+    stopToken = (0, crypto_1.randomUUID)();
+    core.info(`::stop-commands::${stopToken}`);
+};
+const resumeWorkflowCommands = () => {
+    if (stopToken) {
+        core.info(`::${stopToken}::`);
+        stopToken = '';
     }
 };
+/** Emits a warning annotation, also while workflow commands are off. */
+const warn = (message) => {
+    const wasStopped = stopToken !== '';
+    resumeWorkflowCommands();
+    core.warning(message);
+    if (wasStopped)
+        stopWorkflowCommands();
+};
 /**
- * Parses a space-separated file list with proper quote handling.
+ * Parses a file list separated by spaces or line breaks, with quote handling.
  * Tracks which character opened a quote so that e.g. an apostrophe
  * inside double quotes does not close the group.
  */
@@ -104,7 +123,7 @@ const parseFileList = (files) => {
         else if (char === quoteChar) {
             quoteChar = null;
         }
-        else if (char === ' ' && quoteChar === null) {
+        else if (/\s/.test(char) && quoteChar === null) {
             if (current.length > 0) {
                 fileList.push(current);
                 current = '';
@@ -282,13 +301,25 @@ const setupGpg = async (gpgPrivateKey, gpgPassphrase) => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpg-'));
         keyFile = path.join(tmpDir, 'private.key');
         fs.writeFileSync(keyFile, gpgKey, { mode: 0o600 });
-        const importArgs = ['--batch', '--yes', '--import', keyFile];
+        // The passphrase goes through stdin: arguments are logged and listed by ps
+        const passphraseArgs = [
+            '--batch',
+            '--yes',
+            '--pinentry-mode',
+            'loopback',
+            '--passphrase-fd',
+            '0'
+        ];
+        const passphraseOptions = { input: Buffer.from(`${gpgPassphrase}\n`) };
         if (gpgPassphrase) {
-            importArgs.splice(2, 0, '--pinentry-mode', 'loopback', '--passphrase', gpgPassphrase);
+            await exec.exec('gpg', [...passphraseArgs, '--import', keyFile], passphraseOptions);
         }
-        await exec.exec('gpg', importArgs);
+        else {
+            await exec.exec('gpg', ['--batch', '--yes', '--import', keyFile]);
+        }
+        // Read the id from the key file: the keyring may hold other keys
         let gpgOutput = '';
-        await exec.exec('gpg', ['--list-secret-keys', '--keyid-format', 'long', '--with-colons'], {
+        await exec.exec('gpg', ['--show-keys', '--keyid-format', 'long', '--with-colons', keyFile], {
             listeners: {
                 stdout: (data) => {
                     gpgOutput += data.toString();
@@ -304,21 +335,24 @@ const setupGpg = async (gpgPrivateKey, gpgPassphrase) => {
         await exec.exec('git', ['config', '--local', 'user.signingkey', keyId]);
         await exec.exec('git', ['config', '--local', 'commit.gpgsign', 'true']);
         if (gpgPassphrase) {
-            const gpgConfDir = path.join(os.homedir(), '.gnupg');
-            safeMkdirSync(gpgConfDir, 0o700);
-            const agentConfPath = path.join(gpgConfDir, 'gpg-agent.conf');
-            const gpgConfPath = path.join(gpgConfDir, 'gpg.conf');
-            fs.writeFileSync(agentConfPath, 'allow-loopback-pinentry\n', {
-                mode: 0o600
-            });
-            fs.writeFileSync(gpgConfPath, 'use-agent\npinentry-mode loopback\n', {
-                mode: 0o600
-            });
+            // git has no terminal to ask for the passphrase: sign once with it, so
+            // that gpg-agent has the key unlocked when the commit is made
+            const probeFile = path.join(tmpDir, 'probe');
+            fs.writeFileSync(probeFile, '');
             try {
-                await exec.exec('gpgconf', ['--kill', 'gpg-agent']);
+                await exec.exec('gpg', [
+                    ...passphraseArgs,
+                    '--local-user',
+                    keyId,
+                    '--output',
+                    `${probeFile}.sig`,
+                    '--detach-sign',
+                    probeFile
+                ], passphraseOptions);
             }
-            catch {
-                // Ignore errors if gpg-agent is not running
+            finally {
+                safeUnlinkSync(`${probeFile}.sig`);
+                safeUnlinkSync(probeFile);
             }
         }
         return keyId;
@@ -333,7 +367,7 @@ const setupGpg = async (gpgPrivateKey, gpgPassphrase) => {
     }
 };
 exports.setupGpg = setupGpg;
-const hasChanges = async (files, excludeFiles, pathspecFromFile) => {
+const hasChanges = async (files, excludeFiles, pathspecFromFile, fromSubdirectory = false) => {
     // Stage files
     if (pathspecFromFile) {
         await exec.exec('git', ['add', '--pathspec-from-file', pathspecFromFile]);
@@ -354,9 +388,12 @@ const hasChanges = async (files, excludeFiles, pathspecFromFile) => {
         const patterns = parseFileList(excludeFiles);
         for (const pattern of patterns) {
             if (pattern.length > 0) {
-                await exec.exec('git', ['reset', 'HEAD', '--', pattern], {
-                    ignoreReturnCode: true
-                });
+                // -A stages the whole repository, also from a subdirectory: apply the
+                // pattern from the root too
+                const pathspecs = fromSubdirectory && !pattern.startsWith(':')
+                    ? [pattern, `:/${pattern}`]
+                    : [pattern];
+                await exec.exec('git', ['reset', 'HEAD', '--', ...pathspecs]);
             }
         }
     }
@@ -367,12 +404,49 @@ const hasChanges = async (files, excludeFiles, pathspecFromFile) => {
 };
 exports.hasChanges = hasChanges;
 /**
- * Resolves the target branch from inputs and environment variables.
+ * Reads the checked-out branch. Returns an empty string on a detached HEAD.
+ */
+const getCurrentBranch = async () => {
+    let output = '';
+    await exec.exec('git', ['branch', '--show-current'], {
+        ignoreReturnCode: true,
+        silent: true,
+        listeners: {
+            stdout: (data) => {
+                output += data.toString();
+            }
+        }
+    });
+    return output.trim();
+};
+/**
+ * Whether the event is a pull request whose branch lives in another
+ * repository: its name means nothing in this one.
+ */
+const isForkPullRequest = () => {
+    if (!process.env.GITHUB_EVENT_PATH)
+        return false;
+    try {
+        const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf-8'));
+        const head = event.pull_request?.head;
+        return (head !== undefined &&
+            head.repo?.full_name !== process.env.GITHUB_REPOSITORY);
+    }
+    catch {
+        return false;
+    }
+};
+/**
+ * Resolves the target branch from the input, the checked-out branch and the
+ * environment variables.
  * Properly handles refs/heads/, refs/tags/, and unknown ref formats.
  */
-const resolveBranch = (inputBranch) => {
+const resolveBranch = (inputBranch, currentBranch = '') => {
     if (inputBranch)
-        return inputBranch;
+        return inputBranch.replace(/^refs\/heads\//, '');
+    // The event may run on another branch than the one that was checked out
+    if (currentBranch)
+        return currentBranch;
     if (process.env.GITHUB_HEAD_REF) {
         return process.env.GITHUB_HEAD_REF;
     }
@@ -388,30 +462,29 @@ const resolveBranch = (inputBranch) => {
 };
 exports.resolveBranch = resolveBranch;
 const performCommit = async (options) => {
-    const { message, body, files, signCommit, skipHooks, skipIfNoChanges, dryRun, amend, excludeFiles, pathspecFromFile, commitTimestamp } = options;
-    const changes = await hasChanges(files, excludeFiles, pathspecFromFile);
+    const { message, body, files, signCommit, skipHooks, skipIfNoChanges, dryRun, amend, excludeFiles, pathspecFromFile, commitTimestamp, fromSubdirectory } = options;
+    const changes = await hasChanges(files, excludeFiles, pathspecFromFile, fromSubdirectory);
     if (!changes && !amend) {
         if (skipIfNoChanges) {
             core.info('No changes detected. Skipping commit.');
             return { committed: false, sha: '', changedFiles: [] };
         }
         else {
-            core.warning('No changes detected, but proceeding anyway.');
+            warn('No changes detected, but proceeding anyway.');
         }
     }
     // Capture list of changed files before commit
     let changedFilesOutput = '';
-    await exec.exec('git', ['diff', '--cached', '--name-only'], {
+    // -z: without it git quotes and escapes non-ASCII names
+    await exec.exec('git', ['diff', '--cached', '--name-only', '-z'], {
+        silent: true,
         listeners: {
             stdout: (data) => {
                 changedFilesOutput += data.toString();
             }
         }
     });
-    const changedFiles = changedFilesOutput
-        .trim()
-        .split('\n')
-        .filter(f => f.length > 0);
+    const changedFiles = changedFilesOutput.split('\0').filter(f => f.length > 0);
     if (dryRun) {
         let stagedFiles = '';
         await exec.exec('git', ['diff', '--cached', '--name-status'], {
@@ -467,21 +540,72 @@ const performCommit = async (options) => {
     }
     if (amend && changedFiles.length === 0) {
         let amendedFilesOutput = '';
-        await exec.exec('git', ['show', '--name-only', '--format=', 'HEAD'], {
+        await exec.exec('git', ['show', '--name-only', '--format=', '-z', 'HEAD'], {
+            silent: true,
             listeners: {
                 stdout: (data) => {
                     amendedFilesOutput += data.toString();
                 }
             }
         });
-        changedFiles.push(...amendedFilesOutput
-            .trim()
-            .split('\n')
-            .filter(f => f.length > 0));
+        changedFiles.push(...amendedFilesOutput.split('\0').filter(f => f.length > 0));
     }
     return { committed: true, sha: commitSha, changedFiles };
 };
 exports.performCommit = performCommit;
+const findOpenPullRequest = async (apiUrl, repository, token, head, base) => {
+    const query = new URLSearchParams({
+        state: 'open',
+        head: `${repository.split('/')[0]}:${head}`,
+        base
+    });
+    const response = await fetch(`${apiUrl}/repos/${repository}/pulls?${query.toString()}`, {
+        headers: {
+            Authorization: `token ${token}`,
+            Accept: 'application/vnd.github.v3+json',
+            'User-Agent': 'github-commit-push-file'
+        }
+    });
+    if (!response.ok)
+        return undefined;
+    return (await response.json())[0];
+};
+/**
+ * Makes git ignore the credentials left by actions/checkout for this host:
+ * they are sent as a header that wins over the token of the remote URL.
+ */
+const ignoreCheckoutCredentials = (serverUrl) => {
+    const count = parseInt(process.env.GIT_CONFIG_COUNT || '0', 10) || 0;
+    process.env[`GIT_CONFIG_KEY_${count}`] = `http.${serverUrl}/.extraheader`;
+    process.env[`GIT_CONFIG_VALUE_${count}`] = '';
+    process.env.GIT_CONFIG_COUNT = String(count + 1);
+};
+/**
+ * Lists the commits of this run that are on top of the fetched branch, after
+ * a rebase gave them new SHAs or dropped those already present upstream.
+ */
+const getRebasedShas = async (max) => {
+    let output = '';
+    await exec.exec('git', ['rev-list', '--reverse', 'FETCH_HEAD..HEAD'], {
+        silent: true,
+        listeners: {
+            stdout: (data) => {
+                output += data.toString();
+            }
+        }
+    });
+    return output
+        .split('\n')
+        .filter(sha => sha.length > 0)
+        .slice(-max);
+};
+const setNoCommitOutputs = () => {
+    core.setOutput('committed', 'false');
+    core.setOutput('commit_sha', '');
+    core.setOutput('commit_shas', '[]');
+    core.setOutput('commit_url', '');
+    core.setOutput('changed_files', '[]');
+};
 const createPullRequest = async (token, title, body, head, base, draft, labels) => {
     const repository = process.env.GITHUB_REPOSITORY || '';
     const apiUrl = process.env.GITHUB_API_URL || 'https://api.github.com';
@@ -523,11 +647,21 @@ const createPullRequest = async (token, title, body, head, base, draft, labels) 
         },
         body: JSON.stringify(prPayload)
     });
-    if (!response.ok) {
-        const errorData = await response.text();
-        throw new Error(`Failed to create PR: ${errorData}`);
+    let prData;
+    if (response.ok) {
+        prData = (await response.json());
     }
-    const prData = (await response.json());
+    else {
+        const errorData = await response.text();
+        if (response.status === 422 && errorData.includes('already exists')) {
+            // The push updated the pull request of an earlier run: report that one
+            prData = await findOpenPullRequest(apiUrl, repository, token, head, prBase);
+        }
+        if (!prData) {
+            throw new Error(`Failed to create PR: ${errorData}`);
+        }
+        core.info(`Pull request #${prData.number} is already open for ${head}`);
+    }
     // Add labels if provided (PRs use the Issues API for labels)
     if (labels.length > 0) {
         const labelResponse = await fetch(`${apiUrl}/repos/${repository}/issues/${prData.number}/labels`, {
@@ -548,8 +682,24 @@ const createPullRequest = async (token, title, body, head, base, draft, labels) 
 };
 exports.createPullRequest = createPullRequest;
 const run = async () => {
+    let originalRemoteUrl = '';
     try {
         const inputs = getInputs();
+        for (const secret of [
+            inputs.token,
+            inputs.gpgPassphrase,
+            inputs.gpgPrivateKey
+        ]) {
+            if (secret)
+                core.setSecret(secret);
+        }
+        if (inputs.createPr && !inputs.token) {
+            throw new Error('token is required when create_pr is enabled');
+        }
+        if (inputs.branch.startsWith('-')) {
+            throw new Error(`Invalid branch name: ${inputs.branch}`);
+        }
+        stopWorkflowCommands();
         core.info(`Author: ${inputs.authorName} <${inputs.authorEmail}>`);
         if (inputs.workDir) {
             core.info(`Changing working directory to: ${inputs.workDir}`);
@@ -573,10 +723,20 @@ const run = async () => {
         ]);
         // Configure token-based authentication if provided
         if (inputs.token) {
-            core.setSecret(inputs.token);
             const repository = process.env.GITHUB_REPOSITORY || '';
             const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com';
             const host = new URL(serverUrl).host;
+            ignoreCheckoutCredentials(serverUrl);
+            await exec.exec('git', ['config', '--local', '--get', 'remote.origin.url'], {
+                ignoreReturnCode: true,
+                silent: true,
+                listeners: {
+                    stdout: (data) => {
+                        originalRemoteUrl += data.toString();
+                    }
+                }
+            });
+            originalRemoteUrl = originalRemoteUrl.trim();
             await exec.exec('git', [
                 'remote',
                 'set-url',
@@ -592,7 +752,8 @@ const run = async () => {
             await setupGpg(inputs.gpgPrivateKey, inputs.gpgPassphrase);
             core.info('GPG signing enabled');
         }
-        const targetBranch = resolveBranch(inputs.branch);
+        const currentBranch = inputs.branch ? '' : await getCurrentBranch();
+        const targetBranch = resolveBranch(inputs.branch, currentBranch);
         // Build commit options shared across single/multi mode
         const baseCommitOpts = {
             signCommit: inputs.signCommit,
@@ -602,11 +763,12 @@ const run = async () => {
             amend: inputs.amend,
             excludeFiles: inputs.excludeFiles,
             pathspecFromFile: inputs.pathspecFromFile,
-            commitTimestamp: inputs.commitTimestamp
+            commitTimestamp: inputs.commitTimestamp,
+            fromSubdirectory: inputs.workDir !== undefined
         };
         // Perform commits
         let lastResult = { committed: false, sha: '', changedFiles: [] };
-        const allShas = [];
+        let allShas = [];
         const allChangedFiles = [];
         if (inputs.commits.length > 0) {
             core.info(`Processing ${inputs.commits.length} commits...`);
@@ -647,22 +809,21 @@ const run = async () => {
         // Dry run: skip push, tag, PR
         if (inputs.dryRun) {
             core.info('[DRY RUN] Skipping push, tag, and PR creation.');
-            core.setOutput('committed', 'false');
-            core.setOutput('commit_sha', '');
-            core.setOutput('commit_shas', '[]');
-            core.setOutput('commit_url', '');
-            core.setOutput('changed_files', '[]');
+            setNoCommitOutputs();
             return;
         }
         // Nothing committed: skip push, tag, PR
         if (allShas.length === 0) {
             core.info('No commits were made.');
-            core.setOutput('committed', 'false');
-            core.setOutput('commit_sha', '');
-            core.setOutput('commit_shas', '[]');
-            core.setOutput('commit_url', '');
-            core.setOutput('changed_files', '[]');
+            setNoCommitOutputs();
             return;
+        }
+        if (!inputs.branch &&
+            !currentBranch &&
+            targetBranch === process.env.GITHUB_HEAD_REF &&
+            isForkPullRequest()) {
+            throw new Error(`Cannot push: "${targetBranch}" is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}. ` +
+                'Use the "branch" input to push to a branch of this repository.');
         }
         // Push (with optional retry on conflict)
         core.info(`Pushing to branch: ${targetBranch}`);
@@ -671,11 +832,7 @@ const run = async () => {
             pushArgs.push('-f');
         }
         if (inputs.createBranch) {
-            // Strip existing refs/heads/ prefix to avoid double-prefixing
-            const cleanBranch = targetBranch.startsWith('refs/heads/')
-                ? targetBranch.replace('refs/heads/', '')
-                : targetBranch;
-            pushArgs.push('-u', 'origin', `HEAD:refs/heads/${cleanBranch}`);
+            pushArgs.push('-u', 'origin', `HEAD:refs/heads/${targetBranch}`);
         }
         else {
             pushArgs.push('-u', 'origin', `HEAD:${targetBranch}`);
@@ -693,14 +850,17 @@ const run = async () => {
                     break;
                 }
                 if (attempt < maxAttempts) {
-                    core.warning(`Push failed (attempt ${attempt}/${maxAttempts}), pulling with rebase and retrying...`);
-                    const rebaseExit = await exec.exec('git', ['pull', '--rebase', 'origin', targetBranch], { ignoreReturnCode: true });
+                    warn(`Push failed (attempt ${attempt}/${maxAttempts}), pulling with rebase and retrying...`);
+                    const rebaseExit = await exec.exec('git', 
+                    // --autostash: files left out of the commit may be modified
+                    ['pull', '--rebase', '--autostash', 'origin', targetBranch], { ignoreReturnCode: true });
                     if (rebaseExit !== 0) {
                         await exec.exec('git', ['rebase', '--abort'], {
                             ignoreReturnCode: true
                         });
                         throw new Error('Push failed: rebase conflict encountered during retry. Manual intervention required.');
                     }
+                    allShas = await getRebasedShas(allShas.length);
                 }
             }
             if (!pushSuccess) {
@@ -710,19 +870,10 @@ const run = async () => {
         else {
             await exec.exec('git', pushArgs);
         }
-        // Tag
-        if (inputs.tag) {
-            core.info(`Creating tag: ${inputs.tag}`);
-            const tagArgs = ['tag'];
-            if (inputs.tagMessage) {
-                tagArgs.push('-a', inputs.tag, '-m', inputs.tagMessage);
-            }
-            else {
-                tagArgs.push(inputs.tag);
-            }
-            await exec.exec('git', tagArgs);
-            await exec.exec('git', ['push', 'origin', inputs.tag]);
-            core.info(`Tag ${inputs.tag} pushed`);
+        if (allShas.length === 0) {
+            core.info('The remote branch already had these changes.');
+            setNoCommitOutputs();
+            return;
         }
         // Set outputs
         const lastSha = allShas[allShas.length - 1];
@@ -736,12 +887,23 @@ const run = async () => {
         core.setOutput('commit_shas', JSON.stringify(allShas));
         core.setOutput('commit_url', commitUrl);
         core.setOutput('changed_files', JSON.stringify(uniqueChangedFiles));
+        // Tag
+        if (inputs.tag) {
+            core.info(`Creating tag: ${inputs.tag}`);
+            const tagArgs = ['tag'];
+            if (inputs.tagMessage) {
+                tagArgs.push('-a', inputs.tag, '-m', inputs.tagMessage);
+            }
+            else {
+                tagArgs.push(inputs.tag);
+            }
+            await exec.exec('git', tagArgs);
+            await exec.exec('git', ['push', 'origin', `refs/tags/${inputs.tag}`]);
+            core.info(`Tag ${inputs.tag} pushed`);
+        }
         // Create PR if requested
         let prUrl = '';
         if (inputs.createPr) {
-            if (!inputs.token) {
-                throw new Error('token is required when create_pr is enabled');
-            }
             // HEAD now points to the pushed commit
             const prTemplateVars = buildTemplateVars(targetBranch, await getHeadSha());
             const prTitle = expandTemplateVars(inputs.prTitle ||
@@ -789,7 +951,15 @@ const run = async () => {
     }
     catch (e) {
         const error = e;
+        resumeWorkflowCommands();
         core.setFailed(error.message);
+    }
+    finally {
+        resumeWorkflowCommands();
+        if (originalRemoteUrl) {
+            // Do not leave the token in .git/config
+            await exec.exec('git', ['remote', 'set-url', 'origin', originalRemoteUrl], { ignoreReturnCode: true, silent: true });
+        }
     }
 };
 exports.run = run;
@@ -2908,7 +3078,7 @@ const http = __importStar(__nccwpck_require__(8611));
 const https = __importStar(__nccwpck_require__(5692));
 const pm = __importStar(__nccwpck_require__(5836));
 const tunnel = __importStar(__nccwpck_require__(2345));
-const undici_1 = __nccwpck_require__(5476);
+const undici_1 = __nccwpck_require__(9624);
 var HttpCodes;
 (function (HttpCodes) {
     HttpCodes[HttpCodes["OK"] = 200] = "OK";
@@ -4527,34 +4697,34 @@ exports.debug = debug; // for test
 
 /***/ }),
 
-/***/ 5476:
+/***/ 9624:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const Client = __nccwpck_require__(7921)
-const Dispatcher = __nccwpck_require__(1815)
-const Pool = __nccwpck_require__(3848)
-const BalancedPool = __nccwpck_require__(7497)
-const Agent = __nccwpck_require__(4161)
-const ProxyAgent = __nccwpck_require__(9012)
-const EnvHttpProxyAgent = __nccwpck_require__(7077)
-const RetryAgent = __nccwpck_require__(4734)
-const errors = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
+const Client = __nccwpck_require__(5901)
+const Dispatcher = __nccwpck_require__(6347)
+const Pool = __nccwpck_require__(7676)
+const BalancedPool = __nccwpck_require__(2461)
+const Agent = __nccwpck_require__(997)
+const ProxyAgent = __nccwpck_require__(7848)
+const EnvHttpProxyAgent = __nccwpck_require__(1433)
+const RetryAgent = __nccwpck_require__(2010)
+const errors = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
 const { InvalidArgumentError } = errors
-const api = __nccwpck_require__(8419)
-const buildConnector = __nccwpck_require__(6564)
-const MockClient = __nccwpck_require__(6009)
-const MockAgent = __nccwpck_require__(8201)
-const MockPool = __nccwpck_require__(7520)
-const mockErrors = __nccwpck_require__(7185)
-const RetryHandler = __nccwpck_require__(452)
-const { getGlobalDispatcher, setGlobalDispatcher } = __nccwpck_require__(1209)
-const DecoratorHandler = __nccwpck_require__(2495)
-const RedirectHandler = __nccwpck_require__(6134)
-const createRedirectInterceptor = __nccwpck_require__(4024)
+const api = __nccwpck_require__(1791)
+const buildConnector = __nccwpck_require__(728)
+const MockClient = __nccwpck_require__(5245)
+const MockAgent = __nccwpck_require__(9653)
+const MockPool = __nccwpck_require__(5532)
+const mockErrors = __nccwpck_require__(4981)
+const RetryHandler = __nccwpck_require__(6464)
+const { getGlobalDispatcher, setGlobalDispatcher } = __nccwpck_require__(5549)
+const DecoratorHandler = __nccwpck_require__(2611)
+const RedirectHandler = __nccwpck_require__(5306)
+const createRedirectInterceptor = __nccwpck_require__(3548)
 
 Object.assign(Dispatcher.prototype, api)
 
@@ -4572,10 +4742,10 @@ module.exports.DecoratorHandler = DecoratorHandler
 module.exports.RedirectHandler = RedirectHandler
 module.exports.createRedirectInterceptor = createRedirectInterceptor
 module.exports.interceptors = {
-  redirect: __nccwpck_require__(9782),
-  retry: __nccwpck_require__(6158),
-  dump: __nccwpck_require__(3792),
-  dns: __nccwpck_require__(5023)
+  redirect: __nccwpck_require__(2050),
+  retry: __nccwpck_require__(4226),
+  dump: __nccwpck_require__(5508),
+  dns: __nccwpck_require__(2355)
 }
 
 module.exports.buildConnector = buildConnector
@@ -4637,7 +4807,7 @@ function makeDispatcher (fn) {
 module.exports.setGlobalDispatcher = setGlobalDispatcher
 module.exports.getGlobalDispatcher = getGlobalDispatcher
 
-const fetchImpl = (__nccwpck_require__(90).fetch)
+const fetchImpl = (__nccwpck_require__(2774).fetch)
 module.exports.fetch = async function fetch (init, options = undefined) {
   try {
     return await fetchImpl(init, options)
@@ -4649,39 +4819,39 @@ module.exports.fetch = async function fetch (init, options = undefined) {
     throw err
   }
 }
-module.exports.Headers = __nccwpck_require__(32).Headers
-module.exports.Response = __nccwpck_require__(9559).Response
-module.exports.Request = __nccwpck_require__(3459).Request
-module.exports.FormData = __nccwpck_require__(5498).FormData
+module.exports.Headers = __nccwpck_require__(4508).Headers
+module.exports.Response = __nccwpck_require__(6291).Response
+module.exports.Request = __nccwpck_require__(8551).Request
+module.exports.FormData = __nccwpck_require__(8910).FormData
 module.exports.File = globalThis.File ?? (__nccwpck_require__(4573).File)
-module.exports.FileReader = __nccwpck_require__(6463).FileReader
+module.exports.FileReader = __nccwpck_require__(8619).FileReader
 
-const { setGlobalOrigin, getGlobalOrigin } = __nccwpck_require__(8303)
+const { setGlobalOrigin, getGlobalOrigin } = __nccwpck_require__(9259)
 
 module.exports.setGlobalOrigin = setGlobalOrigin
 module.exports.getGlobalOrigin = getGlobalOrigin
 
-const { CacheStorage } = __nccwpck_require__(6577)
-const { kConstruct } = __nccwpck_require__(1449)
+const { CacheStorage } = __nccwpck_require__(7813)
+const { kConstruct } = __nccwpck_require__(5525)
 
 // Cache & CacheStorage are tightly coupled with fetch. Even if it may run
 // in an older version of Node, it doesn't have any use without fetch.
 module.exports.caches = new CacheStorage(kConstruct)
 
-const { deleteCookie, getCookies, getSetCookies, setCookie } = __nccwpck_require__(8865)
+const { deleteCookie, getCookies, getSetCookies, setCookie } = __nccwpck_require__(1981)
 
 module.exports.deleteCookie = deleteCookie
 module.exports.getCookies = getCookies
 module.exports.getSetCookies = getSetCookies
 module.exports.setCookie = setCookie
 
-const { parseMIMEType, serializeAMimeType } = __nccwpck_require__(2992)
+const { parseMIMEType, serializeAMimeType } = __nccwpck_require__(964)
 
 module.exports.parseMIMEType = parseMIMEType
 module.exports.serializeAMimeType = serializeAMimeType
 
-const { CloseEvent, ErrorEvent, MessageEvent } = __nccwpck_require__(6344)
-module.exports.WebSocket = __nccwpck_require__(3690).WebSocket
+const { CloseEvent, ErrorEvent, MessageEvent } = __nccwpck_require__(1612)
+module.exports.WebSocket = __nccwpck_require__(6838).WebSocket
 module.exports.CloseEvent = CloseEvent
 module.exports.ErrorEvent = ErrorEvent
 module.exports.MessageEvent = MessageEvent
@@ -4697,18 +4867,18 @@ module.exports.MockPool = MockPool
 module.exports.MockAgent = MockAgent
 module.exports.mockErrors = mockErrors
 
-const { EventSource } = __nccwpck_require__(1106)
+const { EventSource } = __nccwpck_require__(2254)
 
 module.exports.EventSource = EventSource
 
 
 /***/ }),
 
-/***/ 2810:
+/***/ 2934:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
-const { addAbortListener } = __nccwpck_require__(3564)
-const { RequestAbortedError } = __nccwpck_require__(55)
+const { addAbortListener } = __nccwpck_require__(840)
+const { RequestAbortedError } = __nccwpck_require__(7611)
 
 const kListener = Symbol('kListener')
 const kSignal = Symbol('kSignal')
@@ -4768,17 +4938,17 @@ module.exports = {
 
 /***/ }),
 
-/***/ 9579:
+/***/ 3164:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const assert = __nccwpck_require__(4589)
-const { AsyncResource } = __nccwpck_require__(4317)
-const { InvalidArgumentError, SocketError } = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { addSignal, removeSignal } = __nccwpck_require__(2810)
+const { AsyncResource } = __nccwpck_require__(6698)
+const { InvalidArgumentError, SocketError } = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { addSignal, removeSignal } = __nccwpck_require__(2934)
 
 class ConnectHandler extends AsyncResource {
   constructor (opts, callback) {
@@ -4884,7 +5054,7 @@ module.exports = connect
 
 /***/ }),
 
-/***/ 4658:
+/***/ 2118:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -4899,10 +5069,10 @@ const {
   InvalidArgumentError,
   InvalidReturnValueError,
   RequestAbortedError
-} = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { AsyncResource } = __nccwpck_require__(4317)
-const { addSignal, removeSignal } = __nccwpck_require__(2810)
+} = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { AsyncResource } = __nccwpck_require__(6698)
+const { addSignal, removeSignal } = __nccwpck_require__(2934)
 const assert = __nccwpck_require__(4589)
 
 const kResume = Symbol('resume')
@@ -5143,18 +5313,18 @@ module.exports = pipeline
 
 /***/ }),
 
-/***/ 8295:
+/***/ 4976:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const assert = __nccwpck_require__(4589)
-const { Readable } = __nccwpck_require__(8547)
-const { InvalidArgumentError, RequestAbortedError } = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { getResolveErrorBodyCallback } = __nccwpck_require__(8651)
-const { AsyncResource } = __nccwpck_require__(4317)
+const { Readable } = __nccwpck_require__(9935)
+const { InvalidArgumentError, RequestAbortedError } = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { getResolveErrorBodyCallback } = __nccwpck_require__(1375)
+const { AsyncResource } = __nccwpck_require__(6698)
 
 class RequestHandler extends AsyncResource {
   constructor (opts, callback) {
@@ -5365,7 +5535,7 @@ module.exports.RequestHandler = RequestHandler
 
 /***/ }),
 
-/***/ 2596:
+/***/ 8480:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -5373,11 +5543,11 @@ module.exports.RequestHandler = RequestHandler
 
 const assert = __nccwpck_require__(4589)
 const { finished, PassThrough } = __nccwpck_require__(7075)
-const { InvalidArgumentError, InvalidReturnValueError } = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { getResolveErrorBodyCallback } = __nccwpck_require__(8651)
-const { AsyncResource } = __nccwpck_require__(4317)
-const { addSignal, removeSignal } = __nccwpck_require__(2810)
+const { InvalidArgumentError, InvalidReturnValueError } = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { getResolveErrorBodyCallback } = __nccwpck_require__(1375)
+const { AsyncResource } = __nccwpck_require__(6698)
+const { addSignal, removeSignal } = __nccwpck_require__(2934)
 
 class StreamHandler extends AsyncResource {
   constructor (opts, factory, callback) {
@@ -5427,6 +5597,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -5505,12 +5678,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -5554,7 +5731,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -5593,16 +5770,16 @@ module.exports = stream
 
 /***/ }),
 
-/***/ 9238:
+/***/ 5314:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { InvalidArgumentError, SocketError } = __nccwpck_require__(55)
-const { AsyncResource } = __nccwpck_require__(4317)
-const util = __nccwpck_require__(3564)
-const { addSignal, removeSignal } = __nccwpck_require__(2810)
+const { InvalidArgumentError, SocketError } = __nccwpck_require__(7611)
+const { AsyncResource } = __nccwpck_require__(6698)
+const util = __nccwpck_require__(840)
+const { addSignal, removeSignal } = __nccwpck_require__(2934)
 const assert = __nccwpck_require__(4589)
 
 class UpgradeHandler extends AsyncResource {
@@ -5709,22 +5886,22 @@ module.exports = upgrade
 
 /***/ }),
 
-/***/ 8419:
+/***/ 1791:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-module.exports.request = __nccwpck_require__(8295)
-module.exports.stream = __nccwpck_require__(2596)
-module.exports.pipeline = __nccwpck_require__(4658)
-module.exports.upgrade = __nccwpck_require__(9238)
-module.exports.connect = __nccwpck_require__(9579)
+module.exports.request = __nccwpck_require__(4976)
+module.exports.stream = __nccwpck_require__(8480)
+module.exports.pipeline = __nccwpck_require__(2118)
+module.exports.upgrade = __nccwpck_require__(5314)
+module.exports.connect = __nccwpck_require__(3164)
 
 
 /***/ }),
 
-/***/ 8547:
+/***/ 9935:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -5734,9 +5911,9 @@ module.exports.connect = __nccwpck_require__(9579)
 
 const assert = __nccwpck_require__(4589)
 const { Readable } = __nccwpck_require__(7075)
-const { RequestAbortedError, NotSupportedError, InvalidArgumentError, AbortError } = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { ReadableStreamFrom } = __nccwpck_require__(3564)
+const { RequestAbortedError, NotSupportedError, InvalidArgumentError, AbortError } = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { ReadableStreamFrom } = __nccwpck_require__(840)
 
 const kConsume = Symbol('kConsume')
 const kReading = Symbol('kReading')
@@ -6117,15 +6294,15 @@ module.exports = { Readable: BodyReadable, chunksDecode }
 
 /***/ }),
 
-/***/ 8651:
+/***/ 1375:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 const assert = __nccwpck_require__(4589)
 const {
   ResponseStatusCodeError
-} = __nccwpck_require__(55)
+} = __nccwpck_require__(7611)
 
-const { chunksDecode } = __nccwpck_require__(8547)
+const { chunksDecode } = __nccwpck_require__(9935)
 const CHUNK_LIMIT = 128 * 1024
 
 async function getResolveErrorBodyCallback ({ callback, body, contentType, statusCode, statusMessage, headers }) {
@@ -6217,7 +6394,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6564:
+/***/ 728:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -6225,9 +6402,9 @@ module.exports = {
 
 const net = __nccwpck_require__(7030)
 const assert = __nccwpck_require__(4589)
-const util = __nccwpck_require__(3564)
-const { InvalidArgumentError, ConnectTimeoutError } = __nccwpck_require__(55)
-const timers = __nccwpck_require__(303)
+const util = __nccwpck_require__(840)
+const { InvalidArgumentError, ConnectTimeoutError } = __nccwpck_require__(7611)
+const timers = __nccwpck_require__(2595)
 
 function noop () {}
 
@@ -6465,7 +6642,7 @@ module.exports = buildConnector
 
 /***/ }),
 
-/***/ 6483:
+/***/ 599:
 /***/ ((module) => {
 
 "use strict";
@@ -6591,7 +6768,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 7778:
+/***/ 8230:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -6801,7 +6978,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 55:
+/***/ 7611:
 /***/ ((module) => {
 
 "use strict";
@@ -7234,7 +7411,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6315:
+/***/ 2759:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -7243,7 +7420,7 @@ module.exports = {
 const {
   InvalidArgumentError,
   NotSupportedError
-} = __nccwpck_require__(55)
+} = __nccwpck_require__(7611)
 const assert = __nccwpck_require__(4589)
 const {
   isValidHTTPToken,
@@ -7258,9 +7435,9 @@ const {
   validateHandler,
   getServerName,
   normalizedMethodRecords
-} = __nccwpck_require__(3564)
-const { channels } = __nccwpck_require__(7778)
-const { headerNameLowerCasedRecord } = __nccwpck_require__(6483)
+} = __nccwpck_require__(840)
+const { channels } = __nccwpck_require__(8230)
+const { headerNameLowerCasedRecord } = __nccwpck_require__(599)
 
 // Verifies that a given path is valid does not contain control chars \x00 to \x20
 const invalidPathRegex = /[^\u0021-\u00ff]/
@@ -7503,11 +7680,77 @@ class Request {
     }
   }
 
-  onUpgrade (statusCode, headers, socket) {
+  /**
+   * @param {number|null} statusCode
+   * @param {Buffer[]|null} headers
+   * @param {import('node:stream').Duplex} socket
+   * @param {string} [statusText]
+   */
+  onUpgrade (statusCode, headers, socket, statusText = '') {
+    this.onFinally()
+
     assert(!this.aborted)
     assert(!this.completed)
 
-    return this[kHandler].onUpgrade(statusCode, headers, socket)
+    if (statusCode !== null) {
+      this.#publishUpgradeHeaders(statusCode, headers, statusText)
+    }
+
+    const result = this[kHandler].onUpgrade(statusCode, headers, socket)
+
+    if (!this.aborted) {
+      this.completed = true
+      if (statusCode !== null) {
+        this.#publishUpgradeTrailers()
+      }
+    }
+
+    return result
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {import('node:http2').IncomingHttpHeaders} headers
+   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+   * @param {string} [statusText]
+   */
+  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.headers.hasSubscribers) {
+      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText)
+    }
+    this.#publishUpgradeTrailers()
+  }
+
+  /**
+   * @param {Error} error
+   */
+  onUpgradeError (error) {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.error.hasSubscribers) {
+      channels.error.publish({ request: this, error })
+    }
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {Buffer[]} headers
+   * @param {string} statusText
+   */
+  #publishUpgradeHeaders (statusCode, headers, statusText) {
+    if (channels.headers.hasSubscribers) {
+      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } })
+    }
+  }
+
+  #publishUpgradeTrailers () {
+    if (channels.trailers.hasSubscribers) {
+      channels.trailers.publish({ request: this, trailers: [] })
+    }
   }
 
   onComplete (trailers) {
@@ -7590,7 +7833,13 @@ function processHeader (request, key, val) {
       } else if (typeof val[i] === 'object') {
         throw new InvalidArgumentError(`invalid ${key} header`)
       } else {
-        arr.push(`${val[i]}`)
+        // Coerce primitives (and reject unsafe coercions such as functions
+        // with a crafted toString/Symbol.toPrimitive).
+        const str = `${val[i]}`
+        if (!isValidHeaderValue(str)) {
+          throw new InvalidArgumentError(`invalid ${key} header`)
+        }
+        arr.push(str)
       }
     }
     val = arr
@@ -7601,7 +7850,12 @@ function processHeader (request, key, val) {
   } else if (val === null) {
     val = ''
   } else {
+    // Coerce primitives (and reject unsafe coercions such as functions
+    // with a crafted toString/Symbol.toPrimitive).
     val = `${val}`
+    if (!isValidHeaderValue(val)) {
+      throw new InvalidArgumentError(`invalid ${key} header`)
+    }
   }
 
   if (headerName === 'host') {
@@ -7647,7 +7901,7 @@ module.exports = Request
 
 /***/ }),
 
-/***/ 8015:
+/***/ 5315:
 /***/ ((module) => {
 
 module.exports = {
@@ -7721,7 +7975,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4212:
+/***/ 2592:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -7730,7 +7984,7 @@ module.exports = {
 const {
   wellknownHeaderNames,
   headerNameLowerCasedRecord
-} = __nccwpck_require__(6483)
+} = __nccwpck_require__(599)
 
 class TstNode {
   /** @type {any} */
@@ -7881,14 +8135,14 @@ module.exports = {
 
 /***/ }),
 
-/***/ 3564:
+/***/ 840:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const assert = __nccwpck_require__(4589)
-const { kDestroyed, kBodyUsed, kListeners, kBody } = __nccwpck_require__(8015)
+const { kDestroyed, kBodyUsed, kListeners, kBody } = __nccwpck_require__(5315)
 const { IncomingMessage } = __nccwpck_require__(7067)
 const stream = __nccwpck_require__(7075)
 const net = __nccwpck_require__(7030)
@@ -7896,9 +8150,9 @@ const { Blob } = __nccwpck_require__(4573)
 const nodeUtil = __nccwpck_require__(7975)
 const { stringify } = __nccwpck_require__(1792)
 const { EventEmitter: EE } = __nccwpck_require__(8474)
-const { InvalidArgumentError } = __nccwpck_require__(55)
-const { headerNameLowerCasedRecord } = __nccwpck_require__(6483)
-const { tree } = __nccwpck_require__(4212)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
+const { headerNameLowerCasedRecord } = __nccwpck_require__(599)
+const { tree } = __nccwpck_require__(2592)
 
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(v => Number(v))
 
@@ -8608,19 +8862,19 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4161:
+/***/ 997:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { InvalidArgumentError } = __nccwpck_require__(55)
-const { kClients, kRunning, kClose, kDestroy, kDispatch, kInterceptors } = __nccwpck_require__(8015)
-const DispatcherBase = __nccwpck_require__(9661)
-const Pool = __nccwpck_require__(3848)
-const Client = __nccwpck_require__(7921)
-const util = __nccwpck_require__(3564)
-const createRedirectInterceptor = __nccwpck_require__(4024)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
+const { kClients, kRunning, kClose, kDestroy, kDispatch, kInterceptors } = __nccwpck_require__(5315)
+const DispatcherBase = __nccwpck_require__(5257)
+const Pool = __nccwpck_require__(7676)
+const Client = __nccwpck_require__(5901)
+const util = __nccwpck_require__(840)
+const createRedirectInterceptor = __nccwpck_require__(3548)
 
 const kOnConnect = Symbol('onConnect')
 const kOnDisconnect = Symbol('onDisconnect')
@@ -8637,7 +8891,7 @@ function defaultFactory (origin, opts) {
 }
 
 class Agent extends DispatcherBase {
-  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
     if (typeof factory !== 'function') {
       throw new InvalidArgumentError('factory must be a function.')
     }
@@ -8656,11 +8910,15 @@ class Agent extends DispatcherBase {
       connect = { ...connect }
     }
 
+    if (tls && typeof tls !== 'function') {
+      tls = { ...tls }
+    }
+
     this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
       ? options.interceptors.Agent
       : [createRedirectInterceptor({ maxRedirections })]
 
-    this[kOptions] = { ...util.deepClone(options), connect }
+    this[kOptions] = { ...util.deepClone(options), connect, tls }
     this[kOptions].interceptors = options.interceptors
       ? { ...options.interceptors }
       : undefined
@@ -8745,7 +9003,7 @@ module.exports = Agent
 
 /***/ }),
 
-/***/ 7497:
+/***/ 2461:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -8754,7 +9012,7 @@ module.exports = Agent
 const {
   BalancedPoolMissingUpstreamError,
   InvalidArgumentError
-} = __nccwpck_require__(55)
+} = __nccwpck_require__(7611)
 const {
   PoolBase,
   kClients,
@@ -8762,10 +9020,10 @@ const {
   kAddClient,
   kRemoveClient,
   kGetDispatcher
-} = __nccwpck_require__(3164)
-const Pool = __nccwpck_require__(3848)
-const { kUrl, kInterceptors } = __nccwpck_require__(8015)
-const { parseOrigin } = __nccwpck_require__(3564)
+} = __nccwpck_require__(5464)
+const Pool = __nccwpck_require__(7676)
+const { kUrl, kInterceptors } = __nccwpck_require__(5315)
+const { parseOrigin } = __nccwpck_require__(840)
 const kFactory = Symbol('factory')
 
 const kOptions = Symbol('options')
@@ -8962,7 +9220,7 @@ module.exports = BalancedPool
 
 /***/ }),
 
-/***/ 9641:
+/***/ 5605:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -8971,13 +9229,14 @@ module.exports = BalancedPool
 /* global WebAssembly */
 
 const assert = __nccwpck_require__(4589)
-const util = __nccwpck_require__(3564)
-const { channels } = __nccwpck_require__(7778)
-const timers = __nccwpck_require__(303)
+const util = __nccwpck_require__(840)
+const { channels } = __nccwpck_require__(8230)
+const timers = __nccwpck_require__(2595)
 const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
   RequestAbortedError,
+  InvalidArgumentError,
   HeadersTimeoutError,
   HeadersOverflowError,
   SocketError,
@@ -8985,7 +9244,7 @@ const {
   BodyTimeoutError,
   HTTPParserError,
   ResponseExceededMaxSizeError
-} = __nccwpck_require__(55)
+} = __nccwpck_require__(7611)
 const {
   kUrl,
   kReset,
@@ -9018,9 +9277,9 @@ const {
   kOnError,
   kResume,
   kHTTPContext
-} = __nccwpck_require__(8015)
+} = __nccwpck_require__(5315)
 
-const constants = __nccwpck_require__(5052)
+const constants = __nccwpck_require__(6544)
 const EMPTY_BUF = Buffer.alloc(0)
 const FastBuffer = Buffer[Symbol.species]
 const addListener = util.addListener
@@ -9032,11 +9291,11 @@ const kSocketUsed = Symbol('kSocketUsed')
 let extractBody
 
 async function lazyllhttp () {
-  const llhttpWasmData = process.env.JEST_WORKER_ID ? __nccwpck_require__(5330) : undefined
+  const llhttpWasmData = process.env.JEST_WORKER_ID ? __nccwpck_require__(1510) : undefined
 
   let mod
   try {
-    mod = await WebAssembly.compile(__nccwpck_require__(2430))
+    mod = await WebAssembly.compile(__nccwpck_require__(7138))
   } catch (e) {
     /* istanbul ignore next */
 
@@ -9044,7 +9303,7 @@ async function lazyllhttp () {
     // being enabled, but the occurring of this other error
     // * https://github.com/emscripten-core/emscripten/issues/11495
     // got me to remove that check to avoid breaking Node 12.
-    mod = await WebAssembly.compile(llhttpWasmData || __nccwpck_require__(5330))
+    mod = await WebAssembly.compile(llhttpWasmData || __nccwpck_require__(1510))
   }
 
   return await WebAssembly.instantiate(mod, {
@@ -9270,9 +9529,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -9399,7 +9680,7 @@ class Parser {
   }
 
   onUpgrade (head) {
-    const { upgrade, client, socket, headers, statusCode } = this
+    const { upgrade, client, socket, headers, statusCode, statusText } = this
 
     assert(upgrade)
     assert(client[kSocket] === socket)
@@ -9434,9 +9715,10 @@ class Parser {
     client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'))
 
     try {
-      request.onUpgrade(statusCode, headers, socket)
-    } catch (err) {
-      util.destroy(socket, err)
+      request.onUpgrade(statusCode, headers, socket, statusText)
+    } catch (error) {
+      util.errorRequest(client, request, error)
+      util.destroy(socket, error)
     }
 
     client[kResume]()
@@ -9693,8 +9975,6 @@ async function connectH1 (client, socket) {
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     const parser = this[kParser]
 
     // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -9843,7 +10123,7 @@ async function connectH1 (client, socket) {
 
 function clearIdleSocketValidation (socket) {
   if (socket[kIdleSocketValidationTimeout]) {
-    clearTimeout(socket[kIdleSocketValidationTimeout])
+    clearImmediate(socket[kIdleSocketValidationTimeout])
     socket[kIdleSocketValidationTimeout] = null
   }
 
@@ -9852,15 +10132,23 @@ function clearIdleSocketValidation (socket) {
 
 function scheduleIdleSocketValidation (client, socket) {
   socket[kIdleSocketValidation] = 1
-  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+  // Yield to the check phase (after poll) so unsolicited bytes / FIN / RST
+  // already pending on this idle keep-alive socket are processed before the
+  // next request is written (GHSA-35p6-xmwp-9g52).
+  //
+  // setTimeout(0) pays Node's ~1ms timer floor on every sequential reuse
+  // (#5493). setImmediate avoids that, but an *unref'd* Immediate lets poll
+  // block for ~500ms when the event loop is otherwise idle (#5600 / #5606).
+  // A ref'd Immediate both keeps the pending request alive and makes poll
+  // return immediately — the hybrid those issues asked for.
+  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
     socket[kIdleSocketValidationTimeout] = null
     socket[kIdleSocketValidation] = 2
 
     if (client[kSocket] === socket && !socket.destroyed) {
       client[kResume]()
     }
-  }, 0)
-  socket[kIdleSocketValidationTimeout].unref?.()
+  })
 }
 
 /**
@@ -9952,7 +10240,7 @@ function writeH1 (client, request) {
 
   if (util.isFormDataLike(body)) {
     if (!extractBody) {
-      extractBody = (__nccwpck_require__(1960).extractBody)
+      extractBody = (__nccwpck_require__(916).extractBody)
     }
 
     const [bodyStream, contentType] = extractBody(body)
@@ -9961,8 +10249,16 @@ function writeH1 (client, request) {
     }
     body = bodyStream.stream
     contentLength = bodyStream.length
-  } else if (util.isBlobLike(body) && request.contentType == null && body.type) {
-    headers.push('content-type', body.type)
+  } else if (util.isBlobLike(body) && request.contentType == null) {
+    const contentType = body.type
+    if (contentType) {
+      const contentTypeValue = `${contentType}`
+      if (!util.isValidHeaderValue(contentTypeValue)) {
+        util.errorRequest(client, request, new InvalidArgumentError('invalid content-type header'))
+        return false
+      }
+      headers.push('content-type', contentTypeValue)
+    }
   }
 
   if (body && typeof body.read === 'function') {
@@ -10001,12 +10297,22 @@ function writeH1 (client, request) {
   const socket = client[kSocket]
   clearIdleSocketValidation(socket)
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    util.errorRequest(client, request, err || new RequestAbortedError())
+    if (request.completed) {
+      if (request.upgrade || request.method === 'CONNECT') {
+        util.destroy(socket, new InformationalError('aborted'))
+      }
+      return
+    }
+
+    util.errorRequest(client, request, error || new RequestAbortedError())
 
     util.destroy(body)
     util.destroy(socket, new InformationalError('aborted'))
@@ -10457,21 +10763,22 @@ module.exports = connectH1
 
 /***/ }),
 
-/***/ 6688:
+/***/ 5868:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const assert = __nccwpck_require__(4589)
+const { errorMonitor } = __nccwpck_require__(8474)
 const { pipeline } = __nccwpck_require__(7075)
-const util = __nccwpck_require__(3564)
+const util = __nccwpck_require__(840)
 const {
   RequestContentLengthMismatchError,
   RequestAbortedError,
   SocketError,
   InformationalError
-} = __nccwpck_require__(55)
+} = __nccwpck_require__(7611)
 const {
   kUrl,
   kReset,
@@ -10490,7 +10797,7 @@ const {
   kResume,
   kSize,
   kHTTPContext
-} = __nccwpck_require__(8015)
+} = __nccwpck_require__(5315)
 
 const kOpenStreams = Symbol('open streams')
 
@@ -10538,6 +10845,15 @@ function parseH2Headers (headers) {
   }
 
   return result
+}
+
+/**
+ * @param {import('node:http2').IncomingHttpHeaders} headers
+ * @returns {Buffer[]}
+ */
+function parseH2ResponseHeaders (headers) {
+  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers
+  return parseH2Headers(realHeaders)
 }
 
 async function connectH2 (client, socket) {
@@ -10589,8 +10905,6 @@ async function connectH2 (client, socket) {
   socket[kHTTP2Session] = session
 
   util.addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     this[kError] = err
 
     this[kClient][kOnError](err)
@@ -10664,8 +10978,6 @@ function resumeH2 (client) {
 }
 
 function onHttp2SessionError (err) {
-  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
   this[kSocket][kError] = err
   this[kClient][kOnError](err)
 }
@@ -10760,22 +11072,32 @@ function writeH2 (client, request) {
   headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`
   headers[HTTP2_HEADER_METHOD] = method
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    err = err || new RequestAbortedError()
+    if (request.completed) {
+      if (method === 'CONNECT' && stream != null) {
+        util.destroy(stream, error || new RequestAbortedError())
+      }
+      return
+    }
 
-    util.errorRequest(client, request, err)
+    error = error || new RequestAbortedError()
+
+    util.errorRequest(client, request, error)
 
     if (stream != null) {
-      util.destroy(stream, err)
+      util.destroy(stream, error)
     }
 
     // We do not destroy the socket as we can continue using the session
     // the stream get's destroyed and the session remains to create new streams
-    util.destroy(body, err)
+    util.destroy(body, error)
     client[kQueue][client[kRunningIdx]++] = null
     client[kResume]()
   }
@@ -10794,25 +11116,57 @@ function writeH2 (client, request) {
 
   if (method === 'CONNECT') {
     session.ref()
-    // We are already connected, streams are pending, first request
-    // will create a new stream. We trigger a request to create the stream and wait until
-    // `ready` event is triggered
     // We disabled endStream to allow the user to write to the stream
     stream = session.request(headers, { endStream: false, signal })
+    let upgradeResponseFinished = false
 
-    if (stream.id && !stream.pending) {
-      request.onUpgrade(null, null, stream)
-      ++session[kOpenStreams]
-      client[kQueue][client[kRunningIdx]++] = null
-    } else {
-      stream.once('ready', () => {
-        request.onUpgrade(null, null, stream)
-        ++session[kOpenStreams]
-        client[kQueue][client[kRunningIdx]++] = null
-      })
+    /**
+     * @param {import('node:http2').IncomingHttpHeaders} headers
+     */
+    const onResponse = (headers) => {
+      upgradeResponseFinished = true
+      stream.off(errorMonitor, onUpgradeError)
+      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders)
     }
 
+    /**
+     * @param {Error} error
+     */
+    const onUpgradeError = (error) => {
+      upgradeResponseFinished = true
+      stream.off('response', onResponse)
+      request.onUpgradeError(error)
+    }
+
+    const onReady = () => {
+      try {
+        request.onUpgrade(null, null, stream)
+      } catch (error) {
+        stream.off('response', onResponse)
+        abort(error)
+        return
+      }
+
+      if (request.aborted) {
+        return
+      }
+
+      stream.off('error', abort)
+      stream.once(errorMonitor, onUpgradeError)
+      client[kQueue][client[kRunningIdx]++] = null
+    }
+
+    stream.once('response', onResponse)
+    stream.once('error', abort)
+    ++session[kOpenStreams]
+    onReady()
+
     stream.once('close', () => {
+      if (!upgradeResponseFinished && request.completed) {
+        stream.off('response', onResponse)
+        stream.off(errorMonitor, onUpgradeError)
+        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`))
+      }
       session[kOpenStreams] -= 1
       if (session[kOpenStreams] === 0) session.unref()
     })
@@ -10849,7 +11203,7 @@ function writeH2 (client, request) {
   let contentLength = util.bodyLength(body)
 
   if (util.isFormDataLike(body)) {
-    extractBody ??= (__nccwpck_require__(1960).extractBody)
+    extractBody ??= (__nccwpck_require__(916).extractBody)
 
     const [bodyStream, contentType] = extractBody(body)
     headers['content-type'] = contentType
@@ -11209,7 +11563,7 @@ module.exports = connectH2
 
 /***/ }),
 
-/***/ 7921:
+/***/ 5901:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -11220,16 +11574,16 @@ module.exports = connectH2
 const assert = __nccwpck_require__(4589)
 const net = __nccwpck_require__(7030)
 const http = __nccwpck_require__(7067)
-const util = __nccwpck_require__(3564)
-const { channels } = __nccwpck_require__(7778)
-const Request = __nccwpck_require__(6315)
-const DispatcherBase = __nccwpck_require__(9661)
+const util = __nccwpck_require__(840)
+const { channels } = __nccwpck_require__(8230)
+const Request = __nccwpck_require__(2759)
+const DispatcherBase = __nccwpck_require__(5257)
 const {
   InvalidArgumentError,
   InformationalError,
   ClientDestroyedError
-} = __nccwpck_require__(55)
-const buildConnector = __nccwpck_require__(6564)
+} = __nccwpck_require__(7611)
+const buildConnector = __nccwpck_require__(728)
 const {
   kUrl,
   kServerName,
@@ -11271,9 +11625,9 @@ const {
   kHTTPContext,
   kMaxConcurrentStreams,
   kResume
-} = __nccwpck_require__(8015)
-const connectH1 = __nccwpck_require__(9641)
-const connectH2 = __nccwpck_require__(6688)
+} = __nccwpck_require__(5315)
+const connectH1 = __nccwpck_require__(5605)
+const connectH2 = __nccwpck_require__(5868)
 let deprecatedInterceptorWarned = false
 
 const kClosedResolve = Symbol('kClosedResolve')
@@ -11322,9 +11676,10 @@ class Client extends DispatcherBase {
     // h2
     maxConcurrentStreams,
     allowH2,
-    webSocket
+    webSocket,
+    eventSource
   } = {}) {
-    super({ webSocket })
+    super({ webSocket, eventSource })
 
     if (keepAlive !== undefined) {
       throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -11580,7 +11935,7 @@ class Client extends DispatcherBase {
   }
 }
 
-const createRedirectInterceptor = __nccwpck_require__(4024)
+const createRedirectInterceptor = __nccwpck_require__(3548)
 
 function onError (client, err) {
   if (
@@ -11840,24 +12195,26 @@ module.exports = Client
 
 /***/ }),
 
-/***/ 9661:
+/***/ 5257:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const Dispatcher = __nccwpck_require__(1815)
+const buffer = __nccwpck_require__(4573)
+const Dispatcher = __nccwpck_require__(6347)
 const {
   ClientDestroyedError,
   ClientClosedError,
   InvalidArgumentError
-} = __nccwpck_require__(55)
-const { kDestroy, kClose, kClosed, kDestroyed, kDispatch, kInterceptors } = __nccwpck_require__(8015)
+} = __nccwpck_require__(7611)
+const { kDestroy, kClose, kClosed, kDestroyed, kDispatch, kInterceptors } = __nccwpck_require__(5315)
 
 const kOnDestroyed = Symbol('onDestroyed')
 const kOnClosed = Symbol('onClosed')
 const kInterceptedDispatch = Symbol('Intercepted Dispatch')
 const kWebSocketOptions = Symbol('webSocketOptions')
+const kEventSourceOptions = Symbol('eventSourceOptions')
 
 class DispatcherBase extends Dispatcher {
   constructor (opts) {
@@ -11868,12 +12225,19 @@ class DispatcherBase extends Dispatcher {
     this[kClosed] = false
     this[kOnClosed] = []
     this[kWebSocketOptions] = opts?.webSocket ?? {}
+    this[kEventSourceOptions] = opts?.eventSource ?? {}
   }
 
   get webSocketOptions () {
     return {
       maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
       maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+    }
+  }
+
+  get eventSourceOptions () {
+    return {
+      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
     }
   }
 
@@ -12047,7 +12411,7 @@ module.exports = DispatcherBase
 
 /***/ }),
 
-/***/ 1815:
+/***/ 6347:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -12120,16 +12484,16 @@ module.exports = Dispatcher
 
 /***/ }),
 
-/***/ 7077:
+/***/ 1433:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const DispatcherBase = __nccwpck_require__(9661)
-const { kClose, kDestroy, kClosed, kDestroyed, kDispatch, kNoProxyAgent, kHttpProxyAgent, kHttpsProxyAgent } = __nccwpck_require__(8015)
-const ProxyAgent = __nccwpck_require__(9012)
-const Agent = __nccwpck_require__(4161)
+const DispatcherBase = __nccwpck_require__(5257)
+const { kClose, kDestroy, kClosed, kDestroyed, kDispatch, kNoProxyAgent, kHttpProxyAgent, kHttpsProxyAgent } = __nccwpck_require__(5315)
+const ProxyAgent = __nccwpck_require__(7848)
+const Agent = __nccwpck_require__(997)
 
 const DEFAULT_PORTS = {
   'http:': 80,
@@ -12156,18 +12520,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -12288,7 +12670,7 @@ module.exports = EnvHttpProxyAgent
 
 /***/ }),
 
-/***/ 7816:
+/***/ 6396:
 /***/ ((module) => {
 
 "use strict";
@@ -12413,16 +12795,16 @@ module.exports = class FixedQueue {
 
 /***/ }),
 
-/***/ 3164:
+/***/ 5464:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const DispatcherBase = __nccwpck_require__(9661)
-const FixedQueue = __nccwpck_require__(7816)
-const { kConnected, kSize, kRunning, kPending, kQueued, kBusy, kFree, kUrl, kClose, kDestroy, kDispatch } = __nccwpck_require__(8015)
-const PoolStats = __nccwpck_require__(6698)
+const DispatcherBase = __nccwpck_require__(5257)
+const FixedQueue = __nccwpck_require__(6396)
+const { kConnected, kSize, kRunning, kPending, kQueued, kBusy, kFree, kUrl, kClose, kDestroy, kDispatch } = __nccwpck_require__(5315)
+const PoolStats = __nccwpck_require__(7238)
 
 const kClients = Symbol('clients')
 const kNeedDrain = Symbol('needDrain')
@@ -12615,10 +12997,10 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6698:
+/***/ 7238:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
-const { kFree, kConnected, kPending, kQueued, kRunning, kSize } = __nccwpck_require__(8015)
+const { kFree, kConnected, kPending, kQueued, kRunning, kSize } = __nccwpck_require__(5315)
 const kPool = Symbol('pool')
 
 class PoolStats {
@@ -12656,7 +13038,7 @@ module.exports = PoolStats
 
 /***/ }),
 
-/***/ 3848:
+/***/ 7676:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -12668,14 +13050,14 @@ const {
   kNeedDrain,
   kAddClient,
   kGetDispatcher
-} = __nccwpck_require__(3164)
-const Client = __nccwpck_require__(7921)
+} = __nccwpck_require__(5464)
+const Client = __nccwpck_require__(5901)
 const {
   InvalidArgumentError
-} = __nccwpck_require__(55)
-const util = __nccwpck_require__(3564)
-const { kUrl, kInterceptors } = __nccwpck_require__(8015)
-const buildConnector = __nccwpck_require__(6564)
+} = __nccwpck_require__(7611)
+const util = __nccwpck_require__(840)
+const { kUrl, kInterceptors } = __nccwpck_require__(5315)
+const buildConnector = __nccwpck_require__(728)
 
 const kOptions = Symbol('options')
 const kConnections = Symbol('connections')
@@ -12771,20 +13153,20 @@ module.exports = Pool
 
 /***/ }),
 
-/***/ 9012:
+/***/ 7848:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kProxy, kClose, kDestroy, kDispatch, kInterceptors } = __nccwpck_require__(8015)
+const { kProxy, kClose, kDestroy, kDispatch, kInterceptors } = __nccwpck_require__(5315)
 const { URL } = __nccwpck_require__(3136)
-const Agent = __nccwpck_require__(4161)
-const Pool = __nccwpck_require__(3848)
-const DispatcherBase = __nccwpck_require__(9661)
-const { InvalidArgumentError, RequestAbortedError, SecureProxyConnectionError } = __nccwpck_require__(55)
-const buildConnector = __nccwpck_require__(6564)
-const Client = __nccwpck_require__(7921)
+const Agent = __nccwpck_require__(997)
+const Pool = __nccwpck_require__(7676)
+const DispatcherBase = __nccwpck_require__(5257)
+const { InvalidArgumentError, RequestAbortedError, SecureProxyConnectionError } = __nccwpck_require__(7611)
+const buildConnector = __nccwpck_require__(728)
+const Client = __nccwpck_require__(5901)
 
 const kAgent = Symbol('proxy agent')
 const kClient = Symbol('proxy client')
@@ -12891,7 +13273,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -13053,14 +13438,14 @@ module.exports = ProxyAgent
 
 /***/ }),
 
-/***/ 4734:
+/***/ 2010:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const Dispatcher = __nccwpck_require__(1815)
-const RetryHandler = __nccwpck_require__(452)
+const Dispatcher = __nccwpck_require__(6347)
+const RetryHandler = __nccwpck_require__(6464)
 
 class RetryAgent extends Dispatcher {
   #agent = null
@@ -13096,7 +13481,7 @@ module.exports = RetryAgent
 
 /***/ }),
 
-/***/ 1209:
+/***/ 5549:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -13105,8 +13490,11 @@ module.exports = RetryAgent
 // We include a version number for the Dispatcher API. In case of breaking changes,
 // this version number must be increased to avoid conflicts.
 const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
-const { InvalidArgumentError } = __nccwpck_require__(55)
-const Agent = __nccwpck_require__(4161)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
+const Agent = __nccwpck_require__(997)
+
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
 
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
@@ -13116,16 +13504,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -13136,7 +13535,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 2495:
+/***/ 2611:
 /***/ ((module) => {
 
 "use strict";
@@ -13188,16 +13587,16 @@ module.exports = class DecoratorHandler {
 
 /***/ }),
 
-/***/ 6134:
+/***/ 5306:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const util = __nccwpck_require__(3564)
-const { kBodyUsed } = __nccwpck_require__(8015)
+const util = __nccwpck_require__(840)
+const { kBodyUsed } = __nccwpck_require__(5315)
 const assert = __nccwpck_require__(4589)
-const { InvalidArgumentError } = __nccwpck_require__(55)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
 const EE = __nccwpck_require__(8474)
 
 const redirectableStatusCodes = [300, 301, 302, 303, 307, 308]
@@ -13310,8 +13709,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -13428,25 +13836,47 @@ module.exports = RedirectHandler
 
 /***/ }),
 
-/***/ 452:
+/***/ 6464:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 const assert = __nccwpck_require__(4589)
 
-const { kRetryHandlerDefaultRetry } = __nccwpck_require__(8015)
-const { RequestRetryError } = __nccwpck_require__(55)
+const { kRetryHandlerDefaultRetry } = __nccwpck_require__(5315)
+const { RequestRetryError } = __nccwpck_require__(7611)
 const {
   isDisturbed,
   parseHeaders,
   parseRangeHeader,
   wrapRequestBody
-} = __nccwpck_require__(3564)
+} = __nccwpck_require__(840)
 
 function calculateRetryAfterHeader (retryAfter) {
   const current = Date.now()
   return new Date(retryAfter).getTime() - current
+}
+
+function validatePartialResponseContentLength (headers, range, statusCode, retryCount) {
+  const contentLength = headers['content-length']
+  if (contentLength == null) {
+    return null
+  }
+
+  if (!Number.isFinite(range.start) || !Number.isFinite(range.end)) {
+    return null
+  }
+
+  const length = Number(contentLength)
+  const expectedLength = range.end - range.start + 1
+  if (!Number.isFinite(length) || length !== expectedLength) {
+    return new RequestRetryError('Content-Length mismatch', statusCode, {
+      headers,
+      data: { count: retryCount }
+    })
+  }
+
+  return null
 }
 
 class RetryHandler {
@@ -13502,6 +13932,7 @@ class RetryHandler {
     this.end = null
     this.etag = null
     this.resume = null
+    this.headersSent = false
 
     // Handle possible onConnect duplication
     this.handler.onConnect(reason => {
@@ -13512,6 +13943,20 @@ class RetryHandler {
         this.reason = reason
       }
     })
+  }
+
+  checkpointResponseEnd (headers, resume) {
+    if (this.end == null && this.opts.method !== 'HEAD') {
+      const contentLength = headers['content-length']
+      this.end = contentLength != null ? Number(contentLength) - 1 : null
+
+      assert(
+        this.end == null || Number.isFinite(this.end),
+        'invalid content-length'
+      )
+    }
+
+    this.resume = this.end != null ? resume : null
   }
 
   onRequestSent () {
@@ -13602,7 +14047,12 @@ class RetryHandler {
     this.retryCount += 1
 
     if (statusCode >= 300) {
-      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+      // Only expose a response if no earlier attempt has reached the caller.
+      // Otherwise abort this attempt so the error settles the existing body
+      // instead of replacing it with a new response.
+      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
+        this.headersSent = true
+        this.checkpointResponseEnd(headers, resume)
         return this.handler.onHeaders(
           statusCode,
           rawHeaders,
@@ -13663,10 +14113,23 @@ class RetryHandler {
         return false
       }
 
+      const contentLengthError = validatePartialResponseContentLength(headers, contentRange, statusCode, this.retryCount)
+      if (contentLengthError != null) {
+        this.abort(contentLengthError)
+        return false
+      }
+
       const { start, size, end = size - 1 } = contentRange
 
-      assert(this.start === start, 'content-range mismatch')
-      assert(this.end == null || this.end === end, 'content-range mismatch')
+      if (this.start !== start || (this.end != null && this.end !== end)) {
+        this.abort(
+          new RequestRetryError('Content-Range mismatch', statusCode, {
+            headers,
+            data: { count: this.retryCount }
+          })
+        )
+        return false
+      }
 
       this.resume = resume
       return true
@@ -13678,12 +14141,19 @@ class RetryHandler {
         const range = parseRangeHeader(headers['content-range'])
 
         if (range == null) {
+          this.headersSent = true
           return this.handler.onHeaders(
             statusCode,
             rawHeaders,
             resume,
             statusMessage
           )
+        }
+
+        const contentLengthError = validatePartialResponseContentLength(headers, range, statusCode, this.retryCount)
+        if (contentLengthError != null) {
+          this.abort(contentLengthError)
+          return false
         }
 
         const { start, size, end = size - 1 } = range
@@ -13710,6 +14180,7 @@ class RetryHandler {
       )
 
       this.resume = resume
+      this.headersSent = true
       this.etag = headers.etag != null ? headers.etag : null
 
       // Weak etags are not useful for comparison nor cache
@@ -13749,7 +14220,7 @@ class RetryHandler {
   }
 
   onError (err) {
-    if (this.aborted || isDisturbed(this.opts.body)) {
+    if (this.aborted || isDisturbed(this.opts.body) || (this.headersSent && this.resume == null)) {
       return this.handler.onError(err)
     }
 
@@ -13810,15 +14281,15 @@ module.exports = RetryHandler
 
 /***/ }),
 
-/***/ 5023:
+/***/ 2355:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 const { isIP } = __nccwpck_require__(7030)
 const { lookup } = __nccwpck_require__(610)
-const DecoratorHandler = __nccwpck_require__(2495)
-const { InvalidArgumentError, InformationalError } = __nccwpck_require__(55)
+const DecoratorHandler = __nccwpck_require__(2611)
+const { InvalidArgumentError, InformationalError } = __nccwpck_require__(7611)
 const maxInt = Math.pow(2, 31) - 1
 
 class DNSInstance {
@@ -14193,15 +14664,15 @@ module.exports = interceptorOpts => {
 
 /***/ }),
 
-/***/ 3792:
+/***/ 5508:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const util = __nccwpck_require__(3564)
-const { InvalidArgumentError, RequestAbortedError } = __nccwpck_require__(55)
-const DecoratorHandler = __nccwpck_require__(2495)
+const util = __nccwpck_require__(840)
+const { InvalidArgumentError, RequestAbortedError } = __nccwpck_require__(7611)
+const DecoratorHandler = __nccwpck_require__(2611)
 
 class DumpHandler extends DecoratorHandler {
   #maxSize = 1024 * 1024
@@ -14324,13 +14795,13 @@ module.exports = createDumpInterceptor
 
 /***/ }),
 
-/***/ 4024:
+/***/ 3548:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const RedirectHandler = __nccwpck_require__(6134)
+const RedirectHandler = __nccwpck_require__(5306)
 
 function createRedirectInterceptor ({ maxRedirections: defaultMaxRedirections }) {
   return (dispatch) => {
@@ -14353,12 +14824,12 @@ module.exports = createRedirectInterceptor
 
 /***/ }),
 
-/***/ 9782:
+/***/ 2050:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
-const RedirectHandler = __nccwpck_require__(6134)
+const RedirectHandler = __nccwpck_require__(5306)
 
 module.exports = opts => {
   const globalMaxRedirections = opts?.maxRedirections
@@ -14385,12 +14856,12 @@ module.exports = opts => {
 
 /***/ }),
 
-/***/ 6158:
+/***/ 4226:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
-const RetryHandler = __nccwpck_require__(452)
+const RetryHandler = __nccwpck_require__(6464)
 
 module.exports = globalOpts => {
   return dispatch => {
@@ -14412,14 +14883,14 @@ module.exports = globalOpts => {
 
 /***/ }),
 
-/***/ 5052:
+/***/ 6544:
 /***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
 
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.SPECIAL_HEADERS = exports.HEADER_STATE = exports.MINOR = exports.MAJOR = exports.CONNECTION_TOKEN_CHARS = exports.HEADER_CHARS = exports.TOKEN = exports.STRICT_TOKEN = exports.HEX = exports.URL_CHAR = exports.STRICT_URL_CHAR = exports.USERINFO_CHARS = exports.MARK = exports.ALPHANUM = exports.NUM = exports.HEX_MAP = exports.NUM_MAP = exports.ALPHA = exports.FINISH = exports.H_METHOD_MAP = exports.METHOD_MAP = exports.METHODS_RTSP = exports.METHODS_ICE = exports.METHODS_HTTP = exports.METHODS = exports.LENIENT_FLAGS = exports.FLAGS = exports.TYPE = exports.ERROR = void 0;
-const utils_1 = __nccwpck_require__(480);
+const utils_1 = __nccwpck_require__(6644);
 // C headers
 var ERROR;
 (function (ERROR) {
@@ -14697,7 +15168,7 @@ exports.SPECIAL_HEADERS = {
 
 /***/ }),
 
-/***/ 5330:
+/***/ 1510:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -14710,7 +15181,7 @@ module.exports = Buffer.from('AGFzbQEAAAABJwdgAX8Bf2ADf39/AX9gAX8AYAJ/fwBgBH9/f3
 
 /***/ }),
 
-/***/ 2430:
+/***/ 7138:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -14723,7 +15194,7 @@ module.exports = Buffer.from('AGFzbQEAAAABJwdgAX8Bf2ADf39/AX9gAX8AYAJ/fwBgBH9/f3
 
 /***/ }),
 
-/***/ 480:
+/***/ 6644:
 /***/ ((__unused_webpack_module, exports) => {
 
 "use strict";
@@ -14745,14 +15216,14 @@ exports.enumToMap = enumToMap;
 
 /***/ }),
 
-/***/ 8201:
+/***/ 9653:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kClients } = __nccwpck_require__(8015)
-const Agent = __nccwpck_require__(4161)
+const { kClients } = __nccwpck_require__(5315)
+const Agent = __nccwpck_require__(997)
 const {
   kAgent,
   kMockAgentSet,
@@ -14763,14 +15234,14 @@ const {
   kGetNetConnect,
   kOptions,
   kFactory
-} = __nccwpck_require__(8305)
-const MockClient = __nccwpck_require__(6009)
-const MockPool = __nccwpck_require__(7520)
-const { matchValue, buildMockOptions } = __nccwpck_require__(4521)
-const { InvalidArgumentError, UndiciError } = __nccwpck_require__(55)
-const Dispatcher = __nccwpck_require__(1815)
-const Pluralizer = __nccwpck_require__(2269)
-const PendingInterceptorsFormatter = __nccwpck_require__(5290)
+} = __nccwpck_require__(1077)
+const MockClient = __nccwpck_require__(5245)
+const MockPool = __nccwpck_require__(5532)
+const { matchValue, buildMockOptions } = __nccwpck_require__(1677)
+const { InvalidArgumentError, UndiciError } = __nccwpck_require__(7611)
+const Dispatcher = __nccwpck_require__(6347)
+const Pluralizer = __nccwpck_require__(1265)
+const PendingInterceptorsFormatter = __nccwpck_require__(7062)
 
 class MockAgent extends Dispatcher {
   constructor (opts) {
@@ -14913,15 +15384,15 @@ module.exports = MockAgent
 
 /***/ }),
 
-/***/ 6009:
+/***/ 5245:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const { promisify } = __nccwpck_require__(7975)
-const Client = __nccwpck_require__(7921)
-const { buildMockDispatch } = __nccwpck_require__(4521)
+const Client = __nccwpck_require__(5901)
+const { buildMockDispatch } = __nccwpck_require__(1677)
 const {
   kDispatches,
   kMockAgent,
@@ -14930,10 +15401,10 @@ const {
   kOrigin,
   kOriginalDispatch,
   kConnected
-} = __nccwpck_require__(8305)
-const { MockInterceptor } = __nccwpck_require__(8579)
-const Symbols = __nccwpck_require__(8015)
-const { InvalidArgumentError } = __nccwpck_require__(55)
+} = __nccwpck_require__(1077)
+const { MockInterceptor } = __nccwpck_require__(5567)
+const Symbols = __nccwpck_require__(5315)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
 
 /**
  * MockClient provides an API that extends the Client to influence the mockDispatches.
@@ -14980,13 +15451,13 @@ module.exports = MockClient
 
 /***/ }),
 
-/***/ 7185:
+/***/ 4981:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { UndiciError } = __nccwpck_require__(55)
+const { UndiciError } = __nccwpck_require__(7611)
 
 const kMockNotMatchedError = Symbol.for('undici.error.UND_MOCK_ERR_MOCK_NOT_MATCHED')
 
@@ -15016,13 +15487,13 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8579:
+/***/ 5567:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { getResponseData, buildKey, addMockDispatch } = __nccwpck_require__(4521)
+const { getResponseData, buildKey, addMockDispatch } = __nccwpck_require__(1677)
 const {
   kDispatches,
   kDispatchKey,
@@ -15030,9 +15501,9 @@ const {
   kDefaultTrailers,
   kContentLength,
   kMockDispatch
-} = __nccwpck_require__(8305)
-const { InvalidArgumentError } = __nccwpck_require__(55)
-const { buildURL } = __nccwpck_require__(3564)
+} = __nccwpck_require__(1077)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
+const { buildURL } = __nccwpck_require__(840)
 
 /**
  * Defines the scope API for an interceptor reply
@@ -15231,15 +15702,15 @@ module.exports.MockScope = MockScope
 
 /***/ }),
 
-/***/ 7520:
+/***/ 5532:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const { promisify } = __nccwpck_require__(7975)
-const Pool = __nccwpck_require__(3848)
-const { buildMockDispatch } = __nccwpck_require__(4521)
+const Pool = __nccwpck_require__(7676)
+const { buildMockDispatch } = __nccwpck_require__(1677)
 const {
   kDispatches,
   kMockAgent,
@@ -15248,10 +15719,10 @@ const {
   kOrigin,
   kOriginalDispatch,
   kConnected
-} = __nccwpck_require__(8305)
-const { MockInterceptor } = __nccwpck_require__(8579)
-const Symbols = __nccwpck_require__(8015)
-const { InvalidArgumentError } = __nccwpck_require__(55)
+} = __nccwpck_require__(1077)
+const { MockInterceptor } = __nccwpck_require__(5567)
+const Symbols = __nccwpck_require__(5315)
+const { InvalidArgumentError } = __nccwpck_require__(7611)
 
 /**
  * MockPool provides an API that extends the Pool to influence the mockDispatches.
@@ -15298,7 +15769,7 @@ module.exports = MockPool
 
 /***/ }),
 
-/***/ 8305:
+/***/ 1077:
 /***/ ((module) => {
 
 "use strict";
@@ -15329,21 +15800,21 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4521:
+/***/ 1677:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { MockNotMatchedError } = __nccwpck_require__(7185)
+const { MockNotMatchedError } = __nccwpck_require__(4981)
 const {
   kDispatches,
   kMockAgent,
   kOriginalDispatch,
   kOrigin,
   kGetNetConnect
-} = __nccwpck_require__(8305)
-const { buildURL } = __nccwpck_require__(3564)
+} = __nccwpck_require__(1077)
+const { buildURL } = __nccwpck_require__(840)
 const { STATUS_CODES } = __nccwpck_require__(7067)
 const {
   types: {
@@ -15704,7 +16175,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 5290:
+/***/ 7062:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -15755,7 +16226,7 @@ module.exports = class PendingInterceptorsFormatter {
 
 /***/ }),
 
-/***/ 2269:
+/***/ 1265:
 /***/ ((module) => {
 
 "use strict";
@@ -15792,7 +16263,7 @@ module.exports = class Pluralizer {
 
 /***/ }),
 
-/***/ 303:
+/***/ 2595:
 /***/ ((module) => {
 
 "use strict";
@@ -16223,21 +16694,21 @@ module.exports = {
 
 /***/ }),
 
-/***/ 2542:
+/***/ 3754:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kConstruct } = __nccwpck_require__(1449)
-const { urlEquals, getFieldValues } = __nccwpck_require__(2)
-const { kEnumerableProperty, isDisturbed } = __nccwpck_require__(3564)
-const { webidl } = __nccwpck_require__(9057)
-const { Response, cloneResponse, fromInnerResponse } = __nccwpck_require__(9559)
-const { Request, fromInnerRequest } = __nccwpck_require__(3459)
-const { kState } = __nccwpck_require__(327)
-const { fetching } = __nccwpck_require__(90)
-const { urlIsHttpHttpsScheme, createDeferredPromise, readAllBytes } = __nccwpck_require__(8116)
+const { kConstruct } = __nccwpck_require__(5525)
+const { urlEquals, getFieldValues } = __nccwpck_require__(6006)
+const { kEnumerableProperty, isDisturbed } = __nccwpck_require__(840)
+const { webidl } = __nccwpck_require__(1949)
+const { Response, cloneResponse, fromInnerResponse } = __nccwpck_require__(6291)
+const { Request, fromInnerRequest } = __nccwpck_require__(8551)
+const { kState } = __nccwpck_require__(8371)
+const { fetching } = __nccwpck_require__(2774)
+const { urlIsHttpHttpsScheme, createDeferredPromise, readAllBytes } = __nccwpck_require__(5848)
 const assert = __nccwpck_require__(4589)
 
 /**
@@ -17090,16 +17561,16 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6577:
+/***/ 7813:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kConstruct } = __nccwpck_require__(1449)
-const { Cache } = __nccwpck_require__(2542)
-const { webidl } = __nccwpck_require__(9057)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
+const { kConstruct } = __nccwpck_require__(5525)
+const { Cache } = __nccwpck_require__(3754)
+const { webidl } = __nccwpck_require__(1949)
+const { kEnumerableProperty } = __nccwpck_require__(840)
 
 class CacheStorage {
   /**
@@ -17250,28 +17721,28 @@ module.exports = {
 
 /***/ }),
 
-/***/ 1449:
+/***/ 5525:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 module.exports = {
-  kConstruct: (__nccwpck_require__(8015).kConstruct)
+  kConstruct: (__nccwpck_require__(5315).kConstruct)
 }
 
 
 /***/ }),
 
-/***/ 2:
+/***/ 6006:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const assert = __nccwpck_require__(4589)
-const { URLSerializer } = __nccwpck_require__(2992)
-const { isValidHeaderName } = __nccwpck_require__(8116)
+const { URLSerializer } = __nccwpck_require__(964)
+const { isValidHeaderName } = __nccwpck_require__(5848)
 
 /**
  * @see https://url.spec.whatwg.org/#concept-url-equals
@@ -17316,7 +17787,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4488:
+/***/ 852:
 /***/ ((module) => {
 
 "use strict";
@@ -17336,16 +17807,16 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8865:
+/***/ 1981:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { parseSetCookie } = __nccwpck_require__(6806)
-const { stringify } = __nccwpck_require__(7033)
-const { webidl } = __nccwpck_require__(9057)
-const { Headers } = __nccwpck_require__(32)
+const { parseSetCookie } = __nccwpck_require__(1826)
+const { stringify } = __nccwpck_require__(8093)
+const { webidl } = __nccwpck_require__(1949)
+const { Headers } = __nccwpck_require__(4508)
 
 /**
  * @typedef {Object} Cookie
@@ -17528,15 +17999,15 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6806:
+/***/ 1826:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { maxNameValuePairSize, maxAttributeValueSize } = __nccwpck_require__(4488)
-const { isCTLExcludingHtab } = __nccwpck_require__(7033)
-const { collectASequenceOfCodePointsFast } = __nccwpck_require__(2992)
+const { maxNameValuePairSize, maxAttributeValueSize } = __nccwpck_require__(852)
+const { isCTLExcludingHtab } = __nccwpck_require__(8093)
+const { collectASequenceOfCodePointsFast } = __nccwpck_require__(964)
 const assert = __nccwpck_require__(4589)
 
 /**
@@ -17846,7 +18317,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 7033:
+/***/ 8093:
 /***/ ((module) => {
 
 "use strict";
@@ -17957,7 +18428,7 @@ function validateCookiePath (path) {
 
     if (
       code < 0x20 || // exclude CTLs (0-31)
-      code === 0x7F || // DEL
+      code > 0x7E || // exclude DEL and non-ascii
       code === 0x3B // ;
     ) {
       throw new Error('Invalid cookie path')
@@ -17966,16 +18437,80 @@ function validateCookiePath (path) {
 }
 
 /**
- * I have no idea why these values aren't allowed to be honest,
- * but Deno tests these. - Khafra
+ * <let-dig> ::= <letter> | <digit>
+ *
+ * <letter> ::= any one of the 52 alphabetic characters A through Z in
+ * upper case and a through z in lower case
+ *
+ * <digit> ::= any one of the ten digits 0 through 9r
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @param {number} code
+ */
+function isLetterOrDigit (code) {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) // a-z
+  )
+}
+
+/**
+ * Validates a cookie domain against the "preferred name syntax".
+ *
+ * <domain>      ::= <subdomain> | " "
+ * <subdomain>   ::= <label> | <subdomain> "." <label>
+ * <label>       ::= <let-dig> [ [ <ldh-str> ] <let-dig> ]
+ * <ldh-str>     ::= <let-dig-hyp> | <let-dig-hyp> <ldh-str>
+ * <let-dig-hyp> ::= <let-dig> | "-"
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc1034#section-3.5
+ * @see https://www.rfc-editor.org/rfc/rfc1123#section-2.1
+ * @see https://www.rfc-editor.org/rfc/rfc1035#section-2.3.4
  * @param {string} domain
  */
 function validateCookieDomain (domain) {
-  if (
-    domain.startsWith('-') ||
-    domain.endsWith('.') ||
-    domain.endsWith('-')
-  ) {
+  // <domain> ::= <subdomain> | " "
+  if (domain === ' ') {
+    return
+  }
+
+  if (domain.length > 255) {
+    throw new Error('Invalid cookie domain')
+  }
+
+  let labelLength = 0
+
+  for (let i = 0; i < domain.length; ++i) {
+    const code = domain.charCodeAt(i)
+
+    if (code === 0x2E) {
+      if (labelLength === 0) {
+        throw new Error('Invalid cookie domain')
+      }
+
+      if (domain.charCodeAt(i - 1) === 0x2D) { // "-"
+        throw new Error('Invalid cookie domain')
+      }
+
+      labelLength = 0
+      continue
+    }
+
+    if (labelLength === 0 && !isLetterOrDigit(code)) {
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (!isLetterOrDigit(code) && code !== 0x2D) { // "-"
+      throw new Error('Invalid cookie domain')
+    }
+
+    if (++labelLength > 63) {
+      throw new Error('Invalid cookie domain')
+    }
+  }
+
+  if (labelLength === 0 || domain.charCodeAt(domain.length - 1) === 0x2D) { // "-"
     throw new Error('Invalid cookie domain')
   }
 }
@@ -18118,7 +18653,13 @@ function stringify (cookie) {
 
     const [key, ...value] = part.split('=')
 
-    out.push(`${key.trim()}=${value.join('=')}`)
+    const trimmedKey = key.trim()
+    const joinedValue = value.join('=')
+
+    validateCookieName(trimmedKey)
+    validateCookieValue(joinedValue)
+
+    out.push(`${trimmedKey}=${joinedValue}`)
   }
 
   return out.join('; ')
@@ -18136,13 +18677,14 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8083:
+/***/ 1367:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
+const buffer = __nccwpck_require__(4573)
 const { Transform } = __nccwpck_require__(7075)
-const { isASCIINumber, isValidLastEventId } = __nccwpck_require__(5799)
+const { isASCIINumber, isValidLastEventId } = __nccwpck_require__(5283)
 
 /**
  * @type {number[]} BOM
@@ -18164,6 +18706,63 @@ const COLON = 0x3A
  * @type {32} SPACE
  */
 const SPACE = 0x20
+
+const defaultMaxEventSize = buffer.kStringMaxLength
+
+const DATA = Buffer.from('data')
+const EVENT = Buffer.from('event')
+const ID = Buffer.from('id')
+const RETRY = Buffer.from('retry')
+
+// Each data field creates a string node, and each unconsumed input chunk keeps
+// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+const minParserItems = 1024
+const maxParserItems = 131072
+const bytesPerParserItem = 128
+
+function isASCIINumberBytes (buffer, start) {
+  if (start >= buffer.length) {
+    return false
+  }
+
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] < 0x30 || buffer[i] > 0x39) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isValidLastEventIdBytes (buffer, start) {
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] === 0x00) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isFieldName (line, length, field) {
+  if (length !== field.length) {
+    return false
+  }
+
+  for (let i = 0; i < length; i++) {
+    if (line[i] !== field[i]) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function createMaxEventSizeExceededError () {
+  const error = new Error('EventSource message size exceeded')
+  error.aborted = false
+  return error
+}
 
 /**
  * @typedef {object} EventSourceStreamEvent
@@ -18205,11 +18804,21 @@ class EventSourceStream extends Transform {
   eventEndCheck = false
 
   /**
-   * @type {Buffer}
+   * @type {Buffer[]}
    */
-  buffer = null
+  chunks = []
 
+  chunkIndex = 0
   pos = 0
+  lineChunkIndex = 0
+  linePos = 0
+  lineLength = 0
+  eventSize = 0
+  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+  dataLineCount = 0
+  maxEventSize
+  maxDataLines
+  maxBufferedChunks
 
   event = {
     data: undefined,
@@ -18220,6 +18829,7 @@ class EventSourceStream extends Transform {
 
   /**
    * @param {object} options
+   * @param {number} [options.maxEventSize]
    * @param {eventSourceSettings} options.eventSourceSettings
    * @param {Function} [options.push]
    */
@@ -18231,6 +18841,12 @@ class EventSourceStream extends Transform {
     super(options)
 
     this.state = options.eventSourceSettings || {}
+    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize
+    const parserItemLimit = this.maxEventSize > 0
+      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+      : 0
+    this.maxDataLines = parserItemLimit
+    this.maxBufferedChunks = parserItemLimit
     if (options.push) {
       this.push = options.push
     }
@@ -18248,92 +18864,28 @@ class EventSourceStream extends Transform {
       return
     }
 
-    // Cache the chunk in the buffer, as the data might not be complete while
-    // processing it
-    // TODO: Investigate if there is a more performant way to handle
-    // incoming chunks
-    // see: https://github.com/nodejs/undici/issues/2630
-    if (this.buffer) {
-      this.buffer = Buffer.concat([this.buffer, chunk])
-    } else {
-      this.buffer = chunk
+    // A leading line ending can immediately release the currently buffered
+    // line, even when it uses the final allowed chunk slot.
+    if (this.maxEventSize > 0 &&
+        this.chunks.length >= this.maxBufferedChunks &&
+        chunk[0] !== LF && chunk[0] !== CR) {
+      callback(createMaxEventSizeExceededError())
+      return
     }
+    this.chunks.push(chunk)
 
     // Strip leading byte-order-mark if we opened the stream and started
     // the processing of the incoming data
     if (this.checkBOM) {
-      switch (this.buffer.length) {
-        case 1:
-          // Check if the first byte is the same as the first byte of the BOM
-          if (this.buffer[0] === BOM[0]) {
-            // If it is, we need to wait for more data
-            callback()
-            return
-          }
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-
-          // The buffer only contains one byte so we need to wait for more data
-          callback()
-          return
-        case 2:
-          // Check if the first two bytes are the same as the first two bytes
-          // of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1]
-          ) {
-            // If it is, we need to wait for more data, because the third byte
-            // is needed to determine if it is the BOM or not
-            callback()
-            return
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-          break
-        case 3:
-          // Check if the first three bytes are the same as the first three
-          // bytes of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // If it is, we can drop the buffered data, as it is only the BOM
-            this.buffer = Buffer.alloc(0)
-            // Set the checkBOM flag to false as we don't need to check for the
-            // BOM anymore
-            this.checkBOM = false
-
-            // Await more data
-            callback()
-            return
-          }
-          // If it is not the BOM, we can start processing the data
-          this.checkBOM = false
-          break
-        default:
-          // The buffer is longer than 3 bytes, so we can drop the BOM if it is
-          // present
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // Remove the BOM from the buffer
-            this.buffer = this.buffer.subarray(3)
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          this.checkBOM = false
-          break
+      if (this.handleBOM()) {
+        callback()
+        return
       }
     }
 
-    while (this.pos < this.buffer.length) {
+    while (this.hasCurrentByte()) {
+      const byte = this.currentByte()
+
       // If the previous line ended with an end-of-line, we need to check
       // if the next character is also an end-of-line.
       if (this.eventEndCheck) {
@@ -18346,10 +18898,9 @@ class EventSourceStream extends Transform {
         if (this.crlfCheck) {
           // If the current character is a line feed, we can remove it
           // from the buffer and reset the crlfCheck flag
-          if (this.buffer[this.pos] === LF) {
-            this.buffer = this.buffer.subarray(this.pos + 1)
-            this.pos = 0
+          if (byte === LF) {
             this.crlfCheck = false
+            this.consumeCurrentByte()
 
             // It is possible that the line feed is not the end of the
             // event. We need to check if the next character is an
@@ -18365,19 +18916,17 @@ class EventSourceStream extends Transform {
           this.crlfCheck = false
         }
 
-        if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+        if (byte === LF || byte === CR) {
           // If the current character is a carriage return, we need to
           // set the crlfCheck flag to true, as we need to check if the
           // next character is a line feed so we can remove it from the
           // buffer
-          if (this.buffer[this.pos] === CR) {
+          if (byte === CR) {
             this.crlfCheck = true
           }
 
-          this.buffer = this.buffer.subarray(this.pos + 1)
-          this.pos = 0
-          if (
-            this.event.data !== undefined || this.event.event || this.event.id || this.event.retry) {
+          this.consumeCurrentByte()
+          if (this.hasPendingEvent()) {
             this.processEvent(this.event)
           }
           this.clearEvent()
@@ -18391,22 +18940,23 @@ class EventSourceStream extends Transform {
 
       // If the current character is an end-of-line, we can process the
       // line
-      if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+      if (byte === LF || byte === CR) {
         // If the current character is a carriage return, we need to
         // set the crlfCheck flag to true, as we need to check if the
         // next character is a line feed
-        if (this.buffer[this.pos] === CR) {
+        if (byte === CR) {
           this.crlfCheck = true
         }
 
         // In any case, we can process the line as we reached an
         // end-of-line character
-        this.parseLine(this.buffer.subarray(0, this.pos), this.event)
-
-        // Remove the processed line from the buffer
-        this.buffer = this.buffer.subarray(this.pos + 1)
-        // Reset the position as we removed the processed line from the buffer
-        this.pos = 0
+        try {
+          this.parseLine(this.readLine(), this.event)
+        } catch (error) {
+          callback(error)
+          return
+        }
+        this.consumeCurrentByte()
         // A line was processed and this could be the end of the event. We need
         // to check if the next line is empty to determine if the event is
         // finished.
@@ -18414,15 +18964,28 @@ class EventSourceStream extends Transform {
         continue
       }
 
-      this.pos++
+      // readLine() is only called after CR or LF. Reject an unfinished line
+      // before it can retain an unbounded number of decoded chunks. The seven
+      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+        callback(createMaxEventSizeExceededError())
+        return
+      }
+      this.advanceCursor()
     }
 
     callback()
   }
 
+  _destroy (error, callback) {
+    this.chunks.length = 0
+    this.clearEvent()
+    super._destroy(error, callback)
+  }
+
   /**
    * @param {Buffer} line
-   * @param {EventStreamEvent} event
+   * @param {EventSourceStreamEvent} event
    */
   parseLine (line, event) {
     // If the line is empty (a blank line)
@@ -18439,65 +19002,72 @@ class EventSourceStream extends Transform {
       return
     }
 
-    let field = ''
-    let value = ''
+    let fieldLength = line.length
+    let valueStart = line.length
 
     // If the line contains a U+003A COLON character (:)
     if (colonPosition !== -1) {
-      // Collect the characters on the line before the first U+003A COLON
-      // character (:), and let field be that string.
-      // TODO: Investigate if there is a more performant way to extract the
-      // field
-      // see: https://github.com/nodejs/undici/issues/2630
-      field = line.subarray(0, colonPosition).toString('utf8')
+      fieldLength = colonPosition
 
       // Collect the characters on the line after the first U+003A COLON
       // character (:), and let value be that string.
       // If value starts with a U+0020 SPACE character, remove it from value.
-      let valueStart = colonPosition + 1
+      valueStart = colonPosition + 1
       if (line[valueStart] === SPACE) {
         ++valueStart
       }
-      // TODO: Investigate if there is a more performant way to extract the
-      // value
-      // see: https://github.com/nodejs/undici/issues/2630
-      value = line.subarray(valueStart).toString('utf8')
-
-      // Otherwise, the string is not empty but does not contain a U+003A COLON
-      // character (:)
-    } else {
-      // Process the field using the steps described below, using the whole
-      // line as the field name, and the empty string as the field value.
-      field = line.toString('utf8')
-      value = ''
     }
 
-    // Modify the event with the field name and value. The value is also
-    // decoded as UTF-8
-    switch (field) {
-      case 'data':
-        if (event[field] === undefined) {
-          event[field] = value
-        } else {
-          event[field] += `\n${value}`
-        }
-        break
-      case 'retry':
-        if (isASCIINumber(value)) {
-          event[field] = value
-        }
-        break
-      case 'id':
-        if (isValidLastEventId(value)) {
-          event[field] = value
-        }
-        break
-      case 'event':
-        if (value.length > 0) {
-          event[field] = value
-        }
-        break
+    if (isFieldName(line, fieldLength, DATA)) {
+      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+        throw createMaxEventSizeExceededError()
+      }
+      const valueBytes = line.length - valueStart
+      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes
+      this.setEventFieldSize('data', dataSize)
+
+      const value = line.toString('utf8', valueStart)
+
+      if (event.data === undefined) {
+        event.data = value
+      } else {
+        event.data += `\n${value}`
+      }
+      this.dataLineCount++
+      return
     }
+
+    if (isFieldName(line, fieldLength, RETRY)) {
+      if (isASCIINumberBytes(line, valueStart)) {
+        this.setEventFieldSize('retry', line.length - valueStart)
+        event.retry = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, ID)) {
+      if (isValidLastEventIdBytes(line, valueStart)) {
+        this.setEventFieldSize('id', line.length - valueStart)
+        event.id = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, EVENT)) {
+      if (valueStart < line.length) {
+        this.setEventFieldSize('event', line.length - valueStart)
+        event.event = line.toString('utf8', valueStart)
+      }
+    }
+  }
+
+  setEventFieldSize (field, size) {
+    const eventSize = this.eventSize - this.eventFieldSizes[field] + size
+    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+      throw createMaxEventSizeExceededError()
+    }
+    this.eventSize = eventSize
+    this.eventFieldSizes[field] = size
   }
 
   /**
@@ -18526,12 +19096,159 @@ class EventSourceStream extends Transform {
   }
 
   clearEvent () {
-    this.event = {
-      data: undefined,
-      event: undefined,
-      id: undefined,
-      retry: undefined
+    this.event.data = undefined
+    this.event.event = undefined
+    this.event.id = undefined
+    this.event.retry = undefined
+    this.eventSize = 0
+    this.dataLineCount = 0
+    this.eventFieldSizes.data = 0
+    this.eventFieldSizes.event = 0
+    this.eventFieldSizes.id = 0
+    this.eventFieldSizes.retry = 0
+  }
+
+  hasPendingEvent () {
+    return this.event.data !== undefined ||
+      this.event.event !== undefined ||
+      this.event.id !== undefined ||
+      this.event.retry !== undefined
+  }
+
+  hasCurrentByte () {
+    return this.chunkIndex < this.chunks.length &&
+      this.pos < this.chunks[this.chunkIndex].length
+  }
+
+  currentByte () {
+    return this.chunks[this.chunkIndex][this.pos]
+  }
+
+  consumeCurrentByte () {
+    this.advanceCursor()
+    this.syncLineStartToCursor()
+  }
+
+  advanceCursor () {
+    this.pos++
+
+    while (this.chunkIndex < this.chunks.length && this.pos >= this.chunks[this.chunkIndex].length) {
+      this.chunkIndex++
+      this.pos = 0
     }
+  }
+
+  syncLineStartToCursor () {
+    this.lineChunkIndex = this.chunkIndex
+    this.linePos = this.pos
+    this.lineLength = 0
+    this.dropConsumedChunks()
+  }
+
+  dropConsumedChunks () {
+    if (this.lineChunkIndex > 0) {
+      const consumed = this.lineChunkIndex
+      this.chunks.splice(0, consumed)
+      this.lineChunkIndex = 0
+      this.chunkIndex -= consumed
+    }
+
+    if (this.chunkIndex === this.chunks.length) {
+      this.chunks.length = 0
+      this.chunkIndex = 0
+      this.pos = 0
+      this.lineChunkIndex = 0
+      this.linePos = 0
+    }
+  }
+
+  readLine () {
+    if (this.lineChunkIndex === this.chunkIndex) {
+      return this.chunks[this.chunkIndex].subarray(this.linePos, this.pos)
+    }
+
+    const chunks = []
+    let length = 0
+
+    for (let i = this.lineChunkIndex; i <= this.chunkIndex; i++) {
+      const chunk = this.chunks[i]
+      const start = i === this.lineChunkIndex ? this.linePos : 0
+      const end = i === this.chunkIndex ? this.pos : chunk.length
+      const slice = chunk.subarray(start, end)
+      length += slice.length
+      chunks.push(slice)
+    }
+
+    return Buffer.concat(chunks, length)
+  }
+
+  peekBufferedByte (offset) {
+    let chunkIndex = this.lineChunkIndex
+    let pos = this.linePos
+
+    while (chunkIndex < this.chunks.length) {
+      const chunk = this.chunks[chunkIndex]
+      const remaining = chunk.length - pos
+
+      if (offset < remaining) {
+        return chunk[pos + offset]
+      }
+
+      offset -= remaining
+      chunkIndex++
+      pos = 0
+    }
+  }
+
+  discardLeadingBytes (count) {
+    while (count > 0 && this.lineChunkIndex < this.chunks.length) {
+      const chunk = this.chunks[this.lineChunkIndex]
+      const remaining = chunk.length - this.linePos
+
+      if (count < remaining) {
+        this.linePos += count
+        count = 0
+      } else {
+        count -= remaining
+        this.lineChunkIndex++
+        this.linePos = 0
+      }
+    }
+
+    this.chunkIndex = this.lineChunkIndex
+    this.pos = this.linePos
+    this.dropConsumedChunks()
+  }
+
+  handleBOM () {
+    const first = this.peekBufferedByte(0)
+    const second = this.peekBufferedByte(1)
+    const third = this.peekBufferedByte(2)
+
+    if (second === undefined) {
+      if (first === BOM[0]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return true
+    }
+
+    if (third === undefined) {
+      if (first === BOM[0] && second === BOM[1]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return false
+    }
+
+    if (first === BOM[0] && second === BOM[1] && third === BOM[2]) {
+      this.discardLeadingBytes(3)
+    }
+
+    this.checkBOM = false
+    return !this.hasCurrentByte()
   }
 }
 
@@ -18542,23 +19259,24 @@ module.exports = {
 
 /***/ }),
 
-/***/ 1106:
+/***/ 2254:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const { pipeline } = __nccwpck_require__(7075)
-const { fetching } = __nccwpck_require__(90)
-const { makeRequest } = __nccwpck_require__(3459)
-const { webidl } = __nccwpck_require__(9057)
-const { EventSourceStream } = __nccwpck_require__(8083)
-const { parseMIMEType } = __nccwpck_require__(2992)
-const { createFastMessageEvent } = __nccwpck_require__(6344)
-const { isNetworkError } = __nccwpck_require__(9559)
-const { delay } = __nccwpck_require__(5799)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
-const { environmentSettingsObject } = __nccwpck_require__(8116)
+const { fetching } = __nccwpck_require__(2774)
+const { makeRequest } = __nccwpck_require__(8551)
+const { webidl } = __nccwpck_require__(1949)
+const { EventSourceStream } = __nccwpck_require__(1367)
+const { parseMIMEType } = __nccwpck_require__(964)
+const { createFastMessageEvent } = __nccwpck_require__(1612)
+const { isNetworkError } = __nccwpck_require__(6291)
+const { delay } = __nccwpck_require__(5283)
+const { kEnumerableProperty } = __nccwpck_require__(840)
+const { environmentSettingsObject } = __nccwpck_require__(5848)
+const { getGlobalDispatcher } = __nccwpck_require__(5549)
 
 let experimentalWarned = false
 
@@ -18840,6 +19558,7 @@ class EventSource extends EventTarget {
 
       const eventSourceStream = new EventSourceStream({
         eventSourceSettings: this.#state,
+        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
         push: (event) => {
           this.dispatchEvent(createFastMessageEvent(
             event.type,
@@ -19018,7 +19737,8 @@ webidl.converters.EventSourceInitDict = webidl.dictionaryConverter([
   },
   {
     key: 'dispatcher', // undici only
-    converter: webidl.converters.any
+    converter: webidl.converters.any,
+    defaultValue: () => getGlobalDispatcher()
   }
 ])
 
@@ -19030,7 +19750,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 5799:
+/***/ 5283:
 /***/ ((module) => {
 
 "use strict";
@@ -19075,13 +19795,13 @@ module.exports = {
 
 /***/ }),
 
-/***/ 1960:
+/***/ 916:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const util = __nccwpck_require__(3564)
+const util = __nccwpck_require__(840)
 const {
   ReadableStreamFrom,
   isBlobLike,
@@ -19091,16 +19811,16 @@ const {
   fullyReadBody,
   extractMimeType,
   utf8DecodeBytes
-} = __nccwpck_require__(8116)
-const { FormData } = __nccwpck_require__(5498)
-const { kState } = __nccwpck_require__(327)
-const { webidl } = __nccwpck_require__(9057)
+} = __nccwpck_require__(5848)
+const { FormData } = __nccwpck_require__(8910)
+const { kState } = __nccwpck_require__(8371)
+const { webidl } = __nccwpck_require__(1949)
 const { Blob } = __nccwpck_require__(4573)
 const assert = __nccwpck_require__(4589)
 const { isErrored, isDisturbed } = __nccwpck_require__(7075)
 const { isArrayBuffer } = __nccwpck_require__(3429)
-const { serializeAMimeType } = __nccwpck_require__(2992)
-const { multipartFormDataParser } = __nccwpck_require__(9424)
+const { serializeAMimeType } = __nccwpck_require__(964)
+const { multipartFormDataParser } = __nccwpck_require__(8444)
 let random
 
 try {
@@ -19612,7 +20332,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4123:
+/***/ 5383:
 /***/ ((module) => {
 
 "use strict";
@@ -19744,7 +20464,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 2992:
+/***/ 964:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -20496,13 +21216,13 @@ module.exports = {
 
 /***/ }),
 
-/***/ 4057:
+/***/ 1797:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kConnected, kSize } = __nccwpck_require__(8015)
+const { kConnected, kSize } = __nccwpck_require__(5315)
 
 class CompatWeakRef {
   constructor (value) {
@@ -20550,15 +21270,15 @@ module.exports = function () {
 
 /***/ }),
 
-/***/ 3358:
+/***/ 6306:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const { Blob, File } = __nccwpck_require__(4573)
-const { kState } = __nccwpck_require__(327)
-const { webidl } = __nccwpck_require__(9057)
+const { kState } = __nccwpck_require__(8371)
+const { webidl } = __nccwpck_require__(1949)
 
 // TODO(@KhafraDev): remove
 class FileLike {
@@ -20684,17 +21404,17 @@ module.exports = { FileLike, isFileLike }
 
 /***/ }),
 
-/***/ 9424:
+/***/ 8444:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { isUSVString, bufferToLowerCasedHeaderName } = __nccwpck_require__(3564)
-const { utf8DecodeBytes } = __nccwpck_require__(8116)
-const { HTTP_TOKEN_CODEPOINTS, isomorphicDecode } = __nccwpck_require__(2992)
-const { isFileLike } = __nccwpck_require__(3358)
-const { makeEntry } = __nccwpck_require__(5498)
+const { isUSVString, bufferToLowerCasedHeaderName } = __nccwpck_require__(840)
+const { utf8DecodeBytes } = __nccwpck_require__(5848)
+const { HTTP_TOKEN_CODEPOINTS, isomorphicDecode } = __nccwpck_require__(964)
+const { isFileLike } = __nccwpck_require__(6306)
+const { makeEntry } = __nccwpck_require__(8910)
 const assert = __nccwpck_require__(4589)
 const { File: NodeFile } = __nccwpck_require__(4573)
 
@@ -21166,17 +21886,17 @@ module.exports = {
 
 /***/ }),
 
-/***/ 5498:
+/***/ 8910:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { isBlobLike, iteratorMixin } = __nccwpck_require__(8116)
-const { kState } = __nccwpck_require__(327)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
-const { FileLike, isFileLike } = __nccwpck_require__(3358)
-const { webidl } = __nccwpck_require__(9057)
+const { isBlobLike, iteratorMixin } = __nccwpck_require__(5848)
+const { kState } = __nccwpck_require__(8371)
+const { kEnumerableProperty } = __nccwpck_require__(840)
+const { FileLike, isFileLike } = __nccwpck_require__(6306)
+const { webidl } = __nccwpck_require__(1949)
 const { File: NativeFile } = __nccwpck_require__(4573)
 const nodeUtil = __nccwpck_require__(7975)
 
@@ -21426,7 +22146,7 @@ module.exports = { FormData, makeEntry }
 
 /***/ }),
 
-/***/ 8303:
+/***/ 9259:
 /***/ ((module) => {
 
 "use strict";
@@ -21474,7 +22194,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 32:
+/***/ 4508:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -21482,14 +22202,14 @@ module.exports = {
 
 
 
-const { kConstruct } = __nccwpck_require__(8015)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
+const { kConstruct } = __nccwpck_require__(5315)
+const { kEnumerableProperty } = __nccwpck_require__(840)
 const {
   iteratorMixin,
   isValidHeaderName,
   isValidHeaderValue
-} = __nccwpck_require__(8116)
-const { webidl } = __nccwpck_require__(9057)
+} = __nccwpck_require__(5848)
+const { webidl } = __nccwpck_require__(1949)
 const assert = __nccwpck_require__(4589)
 const util = __nccwpck_require__(7975)
 
@@ -22169,7 +22889,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 90:
+/***/ 2774:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -22183,9 +22903,9 @@ const {
   filterResponse,
   makeResponse,
   fromInnerResponse
-} = __nccwpck_require__(9559)
-const { HeadersList } = __nccwpck_require__(32)
-const { Request, cloneRequest } = __nccwpck_require__(3459)
+} = __nccwpck_require__(6291)
+const { HeadersList } = __nccwpck_require__(4508)
+const { Request, cloneRequest } = __nccwpck_require__(8551)
 const zlib = __nccwpck_require__(8522)
 const {
   bytesMatch,
@@ -22221,23 +22941,23 @@ const {
   buildContentRange,
   createInflate,
   extractMimeType
-} = __nccwpck_require__(8116)
-const { kState, kDispatcher } = __nccwpck_require__(327)
+} = __nccwpck_require__(5848)
+const { kState, kDispatcher } = __nccwpck_require__(8371)
 const assert = __nccwpck_require__(4589)
-const { safelyExtractBody, extractBody } = __nccwpck_require__(1960)
+const { safelyExtractBody, extractBody } = __nccwpck_require__(916)
 const {
   redirectStatusSet,
   nullBodyStatus,
   safeMethodsSet,
   requestBodyHeader,
   subresourceSet
-} = __nccwpck_require__(4123)
+} = __nccwpck_require__(5383)
 const EE = __nccwpck_require__(8474)
 const { Readable, pipeline, finished } = __nccwpck_require__(7075)
-const { addAbortListener, isErrored, isReadable, bufferToLowerCasedHeaderName } = __nccwpck_require__(3564)
-const { dataURLProcessor, serializeAMimeType, minimizeSupportedMimeType } = __nccwpck_require__(2992)
-const { getGlobalDispatcher } = __nccwpck_require__(1209)
-const { webidl } = __nccwpck_require__(9057)
+const { addAbortListener, isErrored, isReadable, bufferToLowerCasedHeaderName } = __nccwpck_require__(840)
+const { dataURLProcessor, serializeAMimeType, minimizeSupportedMimeType } = __nccwpck_require__(964)
+const { getGlobalDispatcher } = __nccwpck_require__(5549)
+const { webidl } = __nccwpck_require__(1949)
 const { STATUS_CODES } = __nccwpck_require__(7067)
 const GET_OR_HEAD = ['GET', 'HEAD']
 
@@ -24125,8 +24845,10 @@ async function httpNetworkFetch (
   // 19. Run these steps in parallel:
 
   //    1. Run these steps, but abort when fetchParams is canceled:
-  fetchParams.controller.onAborted = onAborted
-  fetchParams.controller.on('terminated', onAborted)
+  if (!fetchParams.controller.resume) {
+    fetchParams.controller.on('terminated', onAborted)
+  }
+
   fetchParams.controller.resume = async () => {
     // 1. While true
     while (true) {
@@ -24295,8 +25017,6 @@ async function httpNetworkFetch (
           }
           location = headersList.get('location', true)
 
-          this.body = new Readable({ read: resume })
-
           const decoders = []
 
           const willFollow = location && request.redirect === 'follow' &&
@@ -24314,7 +25034,7 @@ async function httpNetworkFetch (
             // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
             const maxContentEncodings = 5
             if (codings.length > maxContentEncodings) {
-              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
+              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
               return true
             }
 
@@ -24346,6 +25066,8 @@ async function httpNetworkFetch (
               }
             }
           }
+
+          this.body = new Readable({ read: resume })
 
           const onError = this.onError.bind(this)
 
@@ -24391,10 +25113,6 @@ async function httpNetworkFetch (
         onComplete () {
           if (this.abort) {
             fetchParams.controller.off('terminated', this.abort)
-          }
-
-          if (fetchParams.controller.onAborted) {
-            fetchParams.controller.off('terminated', fetchParams.controller.onAborted)
           }
 
           fetchParams.controller.ended = true
@@ -24449,7 +25167,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 3459:
+/***/ 8551:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -24457,16 +25175,16 @@ module.exports = {
 
 
 
-const { extractBody, mixinBody, cloneBody, bodyUnusable } = __nccwpck_require__(1960)
-const { Headers, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = __nccwpck_require__(32)
-const { FinalizationRegistry } = __nccwpck_require__(4057)()
-const util = __nccwpck_require__(3564)
+const { extractBody, mixinBody, cloneBody, bodyUnusable } = __nccwpck_require__(916)
+const { Headers, fill: fillHeaders, HeadersList, setHeadersGuard, getHeadersGuard, setHeadersList, getHeadersList } = __nccwpck_require__(4508)
+const { FinalizationRegistry } = __nccwpck_require__(1797)()
+const util = __nccwpck_require__(840)
 const nodeUtil = __nccwpck_require__(7975)
 const {
   isValidHTTPToken,
   sameOrigin,
   environmentSettingsObject
-} = __nccwpck_require__(8116)
+} = __nccwpck_require__(5848)
 const {
   forbiddenMethodsSet,
   corsSafeListedMethodsSet,
@@ -24476,12 +25194,12 @@ const {
   requestCredentials,
   requestCache,
   requestDuplex
-} = __nccwpck_require__(4123)
+} = __nccwpck_require__(5383)
 const { kEnumerableProperty, normalizedMethodRecordsBase, normalizedMethodRecords } = util
-const { kHeaders, kSignal, kState, kDispatcher } = __nccwpck_require__(327)
-const { webidl } = __nccwpck_require__(9057)
-const { URLSerializer } = __nccwpck_require__(2992)
-const { kConstruct } = __nccwpck_require__(8015)
+const { kHeaders, kSignal, kState, kDispatcher } = __nccwpck_require__(8371)
+const { webidl } = __nccwpck_require__(1949)
+const { URLSerializer } = __nccwpck_require__(964)
+const { kConstruct } = __nccwpck_require__(5315)
 const assert = __nccwpck_require__(4589)
 const { getMaxListeners, setMaxListeners, getEventListeners, defaultMaxListeners } = __nccwpck_require__(8474)
 
@@ -25494,15 +26212,15 @@ module.exports = { Request, makeRequest, fromInnerRequest, cloneRequest }
 
 /***/ }),
 
-/***/ 9559:
+/***/ 6291:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { Headers, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = __nccwpck_require__(32)
-const { extractBody, cloneBody, mixinBody, hasFinalizationRegistry, streamRegistry, bodyUnusable } = __nccwpck_require__(1960)
-const util = __nccwpck_require__(3564)
+const { Headers, HeadersList, fill, getHeadersGuard, setHeadersGuard, setHeadersList } = __nccwpck_require__(4508)
+const { extractBody, cloneBody, mixinBody, hasFinalizationRegistry, streamRegistry, bodyUnusable } = __nccwpck_require__(916)
+const util = __nccwpck_require__(840)
 const nodeUtil = __nccwpck_require__(7975)
 const { kEnumerableProperty } = util
 const {
@@ -25514,16 +26232,16 @@ const {
   isErrorLike,
   isomorphicEncode,
   environmentSettingsObject: relevantRealm
-} = __nccwpck_require__(8116)
+} = __nccwpck_require__(5848)
 const {
   redirectStatusSet,
   nullBodyStatus
-} = __nccwpck_require__(4123)
-const { kState, kHeaders } = __nccwpck_require__(327)
-const { webidl } = __nccwpck_require__(9057)
-const { FormData } = __nccwpck_require__(5498)
-const { URLSerializer } = __nccwpck_require__(2992)
-const { kConstruct } = __nccwpck_require__(8015)
+} = __nccwpck_require__(5383)
+const { kState, kHeaders } = __nccwpck_require__(8371)
+const { webidl } = __nccwpck_require__(1949)
+const { FormData } = __nccwpck_require__(8910)
+const { URLSerializer } = __nccwpck_require__(964)
+const { kConstruct } = __nccwpck_require__(5315)
 const assert = __nccwpck_require__(4589)
 const { types } = __nccwpck_require__(7975)
 
@@ -26112,7 +26830,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 327:
+/***/ 8371:
 /***/ ((module) => {
 
 "use strict";
@@ -26129,7 +26847,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8116:
+/***/ 5848:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -26137,14 +26855,14 @@ module.exports = {
 
 const { Transform } = __nccwpck_require__(7075)
 const zlib = __nccwpck_require__(8522)
-const { redirectStatusSet, referrerPolicySet: referrerPolicyTokens, badPortsSet } = __nccwpck_require__(4123)
-const { getGlobalOrigin } = __nccwpck_require__(8303)
-const { collectASequenceOfCodePoints, collectAnHTTPQuotedString, removeChars, parseMIMEType } = __nccwpck_require__(2992)
+const { redirectStatusSet, referrerPolicySet: referrerPolicyTokens, badPortsSet } = __nccwpck_require__(5383)
+const { getGlobalOrigin } = __nccwpck_require__(9259)
+const { collectASequenceOfCodePoints, collectAnHTTPQuotedString, removeChars, parseMIMEType } = __nccwpck_require__(964)
 const { performance } = __nccwpck_require__(643)
-const { isBlobLike, ReadableStreamFrom, isValidHTTPToken, normalizedMethodRecordsBase } = __nccwpck_require__(3564)
+const { isBlobLike, ReadableStreamFrom, isValidHTTPToken, normalizedMethodRecordsBase } = __nccwpck_require__(840)
 const assert = __nccwpck_require__(4589)
 const { isUint8Array } = __nccwpck_require__(3429)
-const { webidl } = __nccwpck_require__(9057)
+const { webidl } = __nccwpck_require__(1949)
 
 let supportedHashes = []
 
@@ -27769,7 +28487,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 9057:
+/***/ 1949:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -27777,7 +28495,7 @@ module.exports = {
 
 const { types, inspect } = __nccwpck_require__(7975)
 const { markAsUncloneable } = __nccwpck_require__(5919)
-const { toUSVString } = __nccwpck_require__(3564)
+const { toUSVString } = __nccwpck_require__(840)
 
 /** @type {import('../../../types/webidl').Webidl} */
 const webidl = {}
@@ -28472,7 +29190,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 3707:
+/***/ 8999:
 /***/ ((module) => {
 
 "use strict";
@@ -28770,7 +29488,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6463:
+/***/ 8619:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -28780,16 +29498,16 @@ const {
   staticPropertyDescriptors,
   readOperation,
   fireAProgressEvent
-} = __nccwpck_require__(686)
+} = __nccwpck_require__(1938)
 const {
   kState,
   kError,
   kResult,
   kEvents,
   kAborted
-} = __nccwpck_require__(2429)
-const { webidl } = __nccwpck_require__(9057)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
+} = __nccwpck_require__(7993)
+const { webidl } = __nccwpck_require__(1949)
+const { kEnumerableProperty } = __nccwpck_require__(840)
 
 class FileReader extends EventTarget {
   constructor () {
@@ -29122,13 +29840,13 @@ module.exports = {
 
 /***/ }),
 
-/***/ 9617:
+/***/ 9781:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { webidl } = __nccwpck_require__(9057)
+const { webidl } = __nccwpck_require__(1949)
 
 const kState = Symbol('ProgressEvent state')
 
@@ -29208,7 +29926,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 2429:
+/***/ 7993:
 /***/ ((module) => {
 
 "use strict";
@@ -29226,7 +29944,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 686:
+/***/ 1938:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -29238,10 +29956,10 @@ const {
   kResult,
   kAborted,
   kLastProgressEventFired
-} = __nccwpck_require__(2429)
-const { ProgressEvent } = __nccwpck_require__(9617)
-const { getEncoding } = __nccwpck_require__(3707)
-const { serializeAMimeType, parseMIMEType } = __nccwpck_require__(2992)
+} = __nccwpck_require__(7993)
+const { ProgressEvent } = __nccwpck_require__(9781)
+const { getEncoding } = __nccwpck_require__(8999)
+const { serializeAMimeType, parseMIMEType } = __nccwpck_require__(964)
 const { types } = __nccwpck_require__(7975)
 const { StringDecoder } = __nccwpck_require__(3193)
 const { btoa } = __nccwpck_require__(4573)
@@ -29625,28 +30343,28 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8341:
+/***/ 793:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { uid, states, sentCloseFrameState, emptyBuffer, opcodes } = __nccwpck_require__(7916)
+const { uid, states, sentCloseFrameState, emptyBuffer, opcodes } = __nccwpck_require__(776)
 const {
   kReadyState,
   kSentClose,
   kByteParser,
   kReceivedClose,
   kResponse
-} = __nccwpck_require__(2060)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(6437)
-const { channels } = __nccwpck_require__(7778)
-const { CloseEvent } = __nccwpck_require__(6344)
-const { makeRequest } = __nccwpck_require__(3459)
-const { fetching } = __nccwpck_require__(90)
-const { Headers, getHeadersList } = __nccwpck_require__(32)
-const { getDecodeSplit } = __nccwpck_require__(8116)
-const { WebsocketFrameSend } = __nccwpck_require__(8332)
+} = __nccwpck_require__(1336)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(9577)
+const { channels } = __nccwpck_require__(8230)
+const { CloseEvent } = __nccwpck_require__(1612)
+const { makeRequest } = __nccwpck_require__(8551)
+const { fetching } = __nccwpck_require__(2774)
+const { Headers, getHeadersList } = __nccwpck_require__(4508)
+const { getDecodeSplit } = __nccwpck_require__(5848)
+const { WebsocketFrameSend } = __nccwpck_require__(5944)
 
 /** @type {import('crypto')} */
 let crypto
@@ -29738,7 +30456,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -29823,7 +30544,7 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
         // is specified, the server needs to include the same field and one of
         // the selected subprotocol values in its response for the connection to
         // be established.
-        if (!requestProtocols.includes(secProtocol)) {
+        if (requestProtocols === null || !requestProtocols.includes(secProtocol)) {
           failWebsocketConnection(ws, 'Protocol was not set in the opening handshake.')
           return
         }
@@ -30004,7 +30725,7 @@ module.exports = {
 
 /***/ }),
 
-/***/ 7916:
+/***/ 776:
 /***/ ((module) => {
 
 "use strict";
@@ -30078,15 +30799,15 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6344:
+/***/ 1612:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { webidl } = __nccwpck_require__(9057)
-const { kEnumerableProperty } = __nccwpck_require__(3564)
-const { kConstruct } = __nccwpck_require__(8015)
+const { webidl } = __nccwpck_require__(1949)
+const { kEnumerableProperty } = __nccwpck_require__(840)
+const { kConstruct } = __nccwpck_require__(5315)
 const { MessagePort } = __nccwpck_require__(5919)
 
 /**
@@ -30415,13 +31136,13 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8332:
+/***/ 5944:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { maxUnsigned16Bit } = __nccwpck_require__(7916)
+const { maxUnsigned16Bit } = __nccwpck_require__(776)
 
 const BUFFER_SIZE = 16386
 
@@ -30519,15 +31240,15 @@ module.exports = {
 
 /***/ }),
 
-/***/ 617:
+/***/ 3205:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
 const { createInflateRaw, Z_DEFAULT_WINDOWBITS } = __nccwpck_require__(8522)
-const { isValidClientWindowBits } = __nccwpck_require__(6437)
-const { MessageSizeExceededError } = __nccwpck_require__(55)
+const { isValidClientWindowBits } = __nccwpck_require__(9577)
+const { MessageSizeExceededError } = __nccwpck_require__(7611)
 
 const tail = Buffer.from([0x00, 0x00, 0xff, 0xff])
 const kBuffer = Symbol('kBuffer')
@@ -30588,7 +31309,12 @@ class PerMessageDeflate {
 
         if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
           callback(new MessageSizeExceededError())
+          // The inflater may still hold buffered input that can emit a late
+          // zlib error. Remove the data listener, then deterministically stop
+          // the stream so a subsequent 'error' cannot fire without a listener
+          // (which would terminate the process as an unhandled error event).
           this.#inflate.removeAllListeners()
+          this.#inflate.destroy()
           this.#inflate = null
           return
         }
@@ -30627,7 +31353,7 @@ module.exports = { PerMessageDeflate }
 
 /***/ }),
 
-/***/ 8368:
+/***/ 5708:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
@@ -30635,9 +31361,9 @@ module.exports = { PerMessageDeflate }
 
 const { Writable } = __nccwpck_require__(7075)
 const assert = __nccwpck_require__(4589)
-const { parserStates, opcodes, states, emptyBuffer, sentCloseFrameState } = __nccwpck_require__(7916)
-const { kReadyState, kSentClose, kResponse, kReceivedClose } = __nccwpck_require__(2060)
-const { channels } = __nccwpck_require__(7778)
+const { parserStates, opcodes, states, emptyBuffer, sentCloseFrameState } = __nccwpck_require__(776)
+const { kReadyState, kSentClose, kResponse, kReceivedClose } = __nccwpck_require__(1336)
+const { channels } = __nccwpck_require__(8230)
 const {
   isValidStatusCode,
   isValidOpcode,
@@ -30647,11 +31373,11 @@ const {
   isControlFrame,
   isTextBinaryFrame,
   isContinuationFrame
-} = __nccwpck_require__(6437)
-const { WebsocketFrameSend } = __nccwpck_require__(8332)
-const { closeWebSocketConnection } = __nccwpck_require__(8341)
-const { PerMessageDeflate } = __nccwpck_require__(617)
-const { MessageSizeExceededError } = __nccwpck_require__(55)
+} = __nccwpck_require__(9577)
+const { WebsocketFrameSend } = __nccwpck_require__(5944)
+const { closeWebSocketConnection } = __nccwpck_require__(793)
+const { PerMessageDeflate } = __nccwpck_require__(3205)
+const { MessageSizeExceededError } = __nccwpck_require__(7611)
 
 function failWebsocketConnectionWithCode (ws, code, reason) {
   closeWebSocketConnection(ws, code, reason, Buffer.byteLength(reason))
@@ -30882,6 +31608,20 @@ class ByteParser extends Writable {
         if (isControlFrame(this.#info.opcode)) {
           this.#loop = this.parseControlFrame(body)
           this.#state = parserStates.INFO
+
+          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+          // stop parsing and resume on drain so a PING flood cannot grow the
+          // outbound queue without bound.
+          const socket = this.ws[kResponse].socket
+          if (this.#loop && socket.writableNeedDrain) {
+            this.#loop = false
+            socket.once('drain', () => {
+              if (this.destroyed) return
+              this.#loop = true
+              this.run(callback)
+            })
+            return
+          }
         } else {
           if (!this.#info.compressed) {
             if (!this.writeFragments(body)) {
@@ -31148,15 +31888,15 @@ module.exports = {
 
 /***/ }),
 
-/***/ 8184:
+/***/ 8900:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { WebsocketFrameSend } = __nccwpck_require__(8332)
-const { opcodes, sendHints } = __nccwpck_require__(7916)
-const FixedQueue = __nccwpck_require__(7816)
+const { WebsocketFrameSend } = __nccwpck_require__(5944)
+const { opcodes, sendHints } = __nccwpck_require__(776)
+const FixedQueue = __nccwpck_require__(6396)
 
 /** @type {typeof Uint8Array} */
 const FastBuffer = Buffer[Symbol.species]
@@ -31260,7 +32000,7 @@ module.exports = { SendQueue }
 
 /***/ }),
 
-/***/ 2060:
+/***/ 1336:
 /***/ ((module) => {
 
 "use strict";
@@ -31280,17 +32020,17 @@ module.exports = {
 
 /***/ }),
 
-/***/ 6437:
+/***/ 9577:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(2060)
-const { states, opcodes } = __nccwpck_require__(7916)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(6344)
+const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1336)
+const { states, opcodes } = __nccwpck_require__(776)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(1612)
 const { isUtf8 } = __nccwpck_require__(4573)
-const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(2992)
+const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(964)
 
 /* globals Blob */
 
@@ -31488,11 +32228,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -31610,16 +32365,16 @@ module.exports = {
 
 /***/ }),
 
-/***/ 3690:
+/***/ 6838:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
 
 
-const { webidl } = __nccwpck_require__(9057)
-const { URLSerializer } = __nccwpck_require__(2992)
-const { environmentSettingsObject } = __nccwpck_require__(8116)
-const { staticPropertyDescriptors, states, sentCloseFrameState, sendHints } = __nccwpck_require__(7916)
+const { webidl } = __nccwpck_require__(1949)
+const { URLSerializer } = __nccwpck_require__(964)
+const { environmentSettingsObject } = __nccwpck_require__(5848)
+const { staticPropertyDescriptors, states, sentCloseFrameState, sendHints } = __nccwpck_require__(776)
 const {
   kWebSocketURL,
   kReadyState,
@@ -31628,21 +32383,21 @@ const {
   kResponse,
   kSentClose,
   kByteParser
-} = __nccwpck_require__(2060)
+} = __nccwpck_require__(1336)
 const {
   isConnecting,
   isEstablished,
   isClosing,
   isValidSubprotocol,
   fireEvent
-} = __nccwpck_require__(6437)
-const { establishWebSocketConnection, closeWebSocketConnection } = __nccwpck_require__(8341)
-const { ByteParser } = __nccwpck_require__(8368)
-const { kEnumerableProperty, isBlobLike } = __nccwpck_require__(3564)
-const { getGlobalDispatcher } = __nccwpck_require__(1209)
+} = __nccwpck_require__(9577)
+const { establishWebSocketConnection, closeWebSocketConnection } = __nccwpck_require__(793)
+const { ByteParser } = __nccwpck_require__(5708)
+const { kEnumerableProperty, isBlobLike } = __nccwpck_require__(840)
+const { getGlobalDispatcher } = __nccwpck_require__(5549)
 const { types } = __nccwpck_require__(7975)
-const { ErrorEvent, CloseEvent } = __nccwpck_require__(6344)
-const { SendQueue } = __nccwpck_require__(8184)
+const { ErrorEvent, CloseEvent } = __nccwpck_require__(1612)
+const { SendQueue } = __nccwpck_require__(8900)
 
 // https://websockets.spec.whatwg.org/#interface-definition
 class WebSocket extends EventTarget {
@@ -32285,7 +33040,7 @@ module.exports = require("node:assert");
 
 /***/ }),
 
-/***/ 4317:
+/***/ 6698:
 /***/ ((module) => {
 
 "use strict";
