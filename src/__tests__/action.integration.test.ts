@@ -42,6 +42,58 @@ const pushFromElsewhere = (file: string): void => {
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/main')
 }
 
+/** Serves the repositories of a folder over HTTP to those who have the token. */
+const serveGit = async (
+  folder: string,
+  token: string
+): Promise<{server: http.Server; authorizations: string[]}> => {
+  const expected = Buffer.from(`x-access-token:${token}`).toString('base64')
+  const authorizations: string[] = []
+  const server = http.createServer((request, response) => {
+    const authorization = request.headers.authorization ?? ''
+    authorizations.push(authorization)
+    if (authorization !== `basic ${expected}`) {
+      response.writeHead(401, {'www-authenticate': 'Basic realm="git"'})
+      response.end()
+      return
+    }
+    const url = new URL(request.url ?? '', 'http://localhost')
+    const backend = spawn('git', ['http-backend'], {
+      env: {
+        ...env,
+        GIT_PROJECT_ROOT: folder,
+        GIT_HTTP_EXPORT_ALL: '1',
+        PATH_INFO: url.pathname,
+        QUERY_STRING: url.search.slice(1),
+        REQUEST_METHOD: request.method ?? '',
+        CONTENT_TYPE: request.headers['content-type'] ?? '',
+        HTTP_CONTENT_ENCODING: request.headers['content-encoding'] ?? '',
+        REMOTE_USER: 'octocat'
+      }
+    })
+    request.pipe(backend.stdin)
+    const chunks: Buffer[] = []
+    backend.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    backend.on('close', () => {
+      const answer = Buffer.concat(chunks)
+      const end = answer.indexOf('\r\n\r\n')
+      const headers = Object.fromEntries(
+        answer
+          .subarray(0, end)
+          .toString()
+          .split('\r\n')
+          .map(line => line.split(': ') as [string, string])
+      )
+      response.writeHead(parseInt(headers.Status ?? '200', 10), headers)
+      response.end(answer.subarray(end + 4))
+    })
+  })
+  await new Promise<void>(resolve => {
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return {server, authorizations}
+}
+
 const setEvent = (event: unknown): void => {
   env.GITHUB_EVENT_PATH = path.join(root, 'event.json')
   fs.writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify(event))
@@ -160,6 +212,157 @@ describe('staging', () => {
     expect(committedFiles()).toEqual(['package/a.txt'])
   })
 
+  test('keeps the nonbreaking spaces of a name', async () => {
+    const names = ['private\u00a0report', 'end\u00a0', '\u00a0start']
+    for (const name of names) put(name)
+    put('a.txt')
+
+    await runAction({exclude_files: names.join(' ')})
+    expect(committedFiles()).toEqual(['a.txt'])
+
+    await runAction({files: `${names.join('\n')}\n`})
+    expect(committedFiles().sort()).toEqual([...names].sort())
+  })
+
+  describe('of selected files', () => {
+    const staged = (): string[] =>
+      git(work, 'diff', '--cached', '--name-only').split('\n').filter(Boolean)
+
+    beforeEach(() => {
+      put('private')
+      git(work, 'add', 'private')
+      put('public')
+    })
+
+    test.each<Record<string, string>>([
+      {files: 'public'},
+      {commits: '[{"message": "update", "files": "public"}]'}
+    ])('leaves out what was staged before (%j)', async inputs => {
+      const {failed, outputs} = await runAction(inputs)
+
+      expect(failed).toBe(false)
+      expect(committedFiles()).toEqual(['public'])
+      expect(JSON.parse(outputs.changed_files)).toEqual(['public'])
+      expect(staged()).toEqual(['private'])
+      expect(git(work, 'status', '--porcelain')).toBe('A  private')
+    })
+
+    test('reads them from a file too', async () => {
+      fs.writeFileSync(path.join(root, 'list'), 'public\n')
+
+      await runAction({pathspec_from_file: path.join(root, 'list')})
+
+      expect(committedFiles()).toEqual(['public'])
+      expect(staged()).toEqual(['private'])
+    })
+
+    test('takes a file named like an option', async () => {
+      put('--all')
+
+      const {failed} = await runAction({files: '--all'})
+
+      expect(failed).toBe(false)
+      expect(committedFiles()).toEqual(['--all'])
+    })
+
+    test('works from work_dir and for deletions', async () => {
+      put('package/old.txt')
+      git(work, 'add', 'package')
+      git(work, 'commit', '-qm', 'package', '--', 'package')
+      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main')
+      fs.rmSync(path.join(work, 'package/old.txt'))
+      put('package/new.txt')
+
+      await runAction({files: 'old.txt new.txt', work_dir: 'package'})
+
+      // --name-only shows the rename under its new name
+      expect(subjects()[0]).toBe('update')
+      expect(git(remote, 'ls-tree', '-r', '--name-only', 'main')).toBe(
+        'package/new.txt\nseed.txt'
+      )
+      expect(staged()).toEqual(['private'])
+    })
+
+    test('works for the first commit of a repository', async () => {
+      git(work, 'checkout', '-q', '--orphan', 'fresh')
+
+      const {failed} = await runAction({files: 'public'})
+
+      expect(failed).toBe(false)
+      expect(git(remote, 'ls-tree', '-r', '--name-only', 'fresh')).toBe(
+        'public'
+      )
+    })
+
+    test('keeps the merge that is being committed', async () => {
+      git(work, 'commit', '-qm', 'private')
+      git(work, 'checkout', '-q', '-b', 'topic', 'HEAD~1')
+      put('topic.txt')
+      git(work, 'add', 'topic.txt')
+      git(work, 'commit', '-qm', 'topic')
+      git(work, 'checkout', '-q', 'main')
+      git(work, 'merge', '-q', '--no-commit', '--no-ff', 'topic')
+
+      await runAction({files: 'public'})
+
+      expect(git(remote, 'ls-tree', '-r', '--name-only', 'main')).toBe(
+        'private\npublic\nseed.txt\ntopic.txt'
+      )
+    })
+
+    test('still commits everything with -A', async () => {
+      await runAction({files: ' -A\n'})
+
+      expect(committedFiles()).toEqual(['private', 'public'])
+    })
+  })
+
+  test('keeps every name of a long list', async () => {
+    const names = Array.from(
+      {length: 600},
+      (_, i) => `${String(i).padStart(4, '0')}${'é'.repeat(61)}z`
+    )
+    for (const name of ['0000', ...names]) put(name)
+
+    const {outputs} = await runAction({})
+
+    expect(JSON.parse(outputs.changed_files)).toEqual(['0000', ...names])
+  })
+
+  test.each(['true', 'True', 'TRUE'])(
+    'changes nothing with dry_run=%s',
+    async dry_run => {
+      git(work, 'config', 'user.name', 'local name')
+      put('seed.txt', 'staged version')
+      git(work, 'add', 'seed.txt')
+      put('seed.txt', 'edited again')
+      put('a.txt')
+      const state = (): string[] => [
+        git(work, 'status', '--porcelain'),
+        git(work, 'show', ':seed.txt'),
+        fs.readFileSync(path.join(work, '.git/config'), 'utf8')
+      ]
+      const before = state()
+
+      for (const files of ['a.txt', '-A']) {
+        const {failed} = await runAction({files, dry_run, token: 'TOKEN'})
+        expect(failed).toBe(false)
+        expect(log).toContain('A\ta.txt')
+        expect(state()).toEqual(before)
+      }
+      expect(subjects()).toEqual(['seed'])
+    }
+  )
+
+  test('does nothing when dry_run is not a boolean', async () => {
+    put('a.txt')
+
+    const {failed} = await runAction({dry_run: 'yes'})
+
+    expect(failed).toBe(true)
+    expect(subjects()).toEqual(['seed'])
+  })
+
   test('reports file names unquoted', async () => {
     put('é à.txt')
 
@@ -196,6 +399,108 @@ describe('push target', () => {
     expect(changed.failed).toBe(true)
     expect(log).toContain('fork')
     expect(subjects()).toEqual(['seed'])
+  })
+
+  describe('on a pull request', () => {
+    const run = async (inputs = {}): Promise<boolean> => {
+      pushFromElsewhere('other.txt')
+      put('a.txt')
+      return (await runAction(inputs)).failed
+    }
+
+    beforeEach(() => {
+      env.GITHUB_HEAD_REF = 'main'
+      env.GITHUB_EVENT_NAME = 'pull_request_target'
+    })
+
+    test.each([
+      ['a fork', {full_name: 'fork/repo'}],
+      ['a deleted fork', null]
+    ])('of %s, is not the checked-out branch either', async (_name, repo) => {
+      setEvent({pull_request: {head: {repo}}})
+
+      expect(await run()).toBe(true)
+      expect(log).toContain('fork')
+      expect(subjects()).toEqual(['other', 'seed'])
+    })
+
+    test.each([
+      ['missing', () => undefined],
+      [
+        'not found',
+        () => {
+          env.GITHUB_EVENT_PATH = path.join(root, 'nowhere.json')
+        }
+      ],
+      [
+        'not JSON',
+        () => {
+          setEvent({})
+          fs.writeFileSync(env.GITHUB_EVENT_PATH, '{"pull_request":')
+        }
+      ],
+      ['without a pull request', () => setEvent({})],
+      ['null', () => setEvent(null)]
+    ])('is refused when the event file is %s', async (_name, prepare) => {
+      prepare()
+
+      expect(await run()).toBe(true)
+      expect(log).toContain('fork')
+      expect(subjects()).toEqual(['other', 'seed'])
+    })
+
+    test('of this repository, is its branch', async () => {
+      env.GITHUB_HEAD_REF = 'feature'
+      setEvent({pull_request: {head: {repo: {full_name: 'owner/repo'}}}})
+      git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/feature')
+      git(work, 'checkout', '-q', '--detach')
+
+      expect(await run()).toBe(false)
+      expect(subjects('feature')).toEqual(['update', 'seed'])
+    })
+
+    test('of a fork, can be another branch that is named', async () => {
+      setEvent({pull_request: {head: {repo: {full_name: 'fork/repo'}}}})
+
+      expect(await run({branch: 'auto', create_branch: 'true'})).toBe(false)
+      expect(subjects('auto')).toEqual(['update', 'seed'])
+    })
+  })
+
+  test('is a branch, even when a tag has its name', async () => {
+    git(work, 'push', '-q', 'origin', 'HEAD:refs/tags/release')
+    const tagged = git(remote, 'rev-parse', 'refs/tags/release')
+    put('a.txt')
+
+    const {failed} = await runAction({branch: 'release'})
+
+    expect(failed).toBe(false)
+    expect(git(remote, 'rev-parse', 'refs/tags/release')).toBe(tagged)
+    expect(subjects('refs/heads/release')).toEqual(['update', 'seed'])
+  })
+
+  test('is the tag of a tag event', async () => {
+    git(work, 'push', '-q', 'origin', 'HEAD:refs/tags/v1')
+    git(work, 'checkout', '-q', '--detach')
+    env.GITHUB_REF = 'refs/tags/v1'
+    put('a.txt')
+
+    const {failed} = await runAction({})
+
+    expect(failed).toBe(false)
+    expect(subjects('refs/tags/v1')).toEqual(['update', 'seed'])
+    expect(git(remote, 'branch', '--format=%(refname:short)')).toBe('main')
+  })
+
+  test('is not created from a detached HEAD without create_branch', async () => {
+    git(work, 'checkout', '-q', '--detach')
+    put('a.txt')
+
+    const {failed} = await runAction({branch: 'mian'})
+
+    expect(failed).toBe(true)
+    expect(log).toContain('create_branch')
+    expect(git(remote, 'branch', '--format=%(refname:short)')).toBe('main')
   })
 
   test('rejects a branch name that git would read as an option', async () => {
@@ -257,6 +562,65 @@ describe('retry_on_conflict', () => {
     )
   })
 
+  test('fails when these files conflict with the remote, and puts them back', async () => {
+    pushFromElsewhere('seed.txt')
+    put('seed.txt', 'local change')
+    put('a.txt')
+
+    const {failed} = await runAction({...retry, files: 'a.txt'})
+
+    expect(failed).toBe(true)
+    expect(log).toContain('conflict with the remote changes')
+    expect(subjects()).toEqual(['other', 'seed'])
+    expect(git(work, 'status', '--porcelain')).toBe('M seed.txt')
+    expect(fs.readFileSync(path.join(work, 'seed.txt'), 'utf8')).toBe(
+      'local change'
+    )
+    expect(git(work, 'stash', 'list')).toBe('')
+  })
+
+  test('does not report an older local commit as its own', async () => {
+    put('older.txt')
+    git(work, 'add', 'older.txt')
+    git(work, 'commit', '-qm', 'older')
+    pushFromElsewhere('a.txt')
+    put('a.txt', 'other')
+
+    const {failed, outputs} = await runAction(retry)
+
+    expect(failed).toBe(false)
+    expect(outputs).toMatchObject({
+      committed: 'false',
+      commit_sha: '',
+      commit_shas: '[]',
+      changed_files: '[]'
+    })
+    expect(subjects()).toEqual(['older', 'other', 'seed'])
+  })
+
+  test('reports the only commit that the remote did not have', async () => {
+    put('older.txt')
+    git(work, 'add', 'older.txt')
+    git(work, 'commit', '-qm', 'older')
+    pushFromElsewhere('b.txt')
+    put('a.txt')
+    put('b.txt', 'other')
+
+    const {outputs} = await runAction({
+      ...retry,
+      commits: JSON.stringify([
+        {message: 'same', files: 'a.txt'},
+        {message: 'same', files: 'b.txt'}
+      ])
+    })
+
+    expect(subjects()).toEqual(['same', 'older', 'other', 'seed'])
+    expect(JSON.parse(outputs.commit_shas)).toEqual([
+      git(remote, 'rev-parse', 'main')
+    ])
+    expect(JSON.parse(outputs.changed_files)).toEqual(['a.txt'])
+  })
+
   test('reports no commit when the remote already has the change', async () => {
     pushFromElsewhere('a.txt')
     put('a.txt', 'other')
@@ -271,13 +635,30 @@ describe('retry_on_conflict', () => {
 })
 
 describe('credentials', () => {
-  const authedUrl = 'https://x-access-token:TOKEN@github.com/owner/repo.git'
+  const url = 'https://x-access-token@github.com/owner/repo.git'
+  const config = (): string =>
+    fs.readFileSync(path.join(work, '.git/config'), 'utf8')
 
   beforeEach(() => {
     // The action rewrites the remote URL: send it to the local repository
-    git(work, 'config', `url.${remote}.insteadOf`, authedUrl)
+    git(work, 'config', `url.${remote}.insteadOf`, url)
     put('a.txt')
   })
+
+  /** Puts a git in the PATH that logs its arguments, then runs the real one. */
+  const spyOnGit = (extra = ''): (() => string) => {
+    const real = execFileSync('/bin/sh', ['-c', 'command -v git'], {env})
+    const bin = path.join(root, 'bin')
+    const calls = path.join(root, 'git-calls')
+    fs.mkdirSync(bin)
+    fs.writeFileSync(
+      path.join(bin, 'git'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\n${extra}\nexec '${real.toString().trim()}' "$@"\n`,
+      {mode: 0o755}
+    )
+    env.PATH = `${bin}:${env.PATH}`
+    return () => fs.readFileSync(calls, 'utf8')
+  }
 
   test('the token wins over the header left by actions/checkout', async () => {
     git(
@@ -288,23 +669,113 @@ describe('credentials', () => {
     )
     fs.writeFileSync(
       path.join(work, '.git/hooks/pre-push'),
-      '#!/bin/sh\ngit config --get-urlmatch http.extraheader https://github.com/owner/repo.git > "$HOME/header"\n',
+      '#!/bin/sh\ngit config --get-all http.https://github.com/.extraheader > "$HOME/header"\n',
       {mode: 0o755}
     )
 
     const {failed} = await runAction({token: 'TOKEN'})
 
     expect(failed).toBe(false)
-    expect(fs.readFileSync(path.join(root, 'header'), 'utf8').trim()).toBe('')
+    // git forgets the headers that come before the empty one
+    const [, , ...headers] = fs
+      .readFileSync(path.join(root, 'header'), 'utf8')
+      .split('\n')
+    expect(headers).toEqual([
+      `AUTHORIZATION: basic ${Buffer.from('x-access-token:TOKEN').toString('base64')}`,
+      ''
+    ])
   })
 
   test('the token does not stay in .git/config', async () => {
     await runAction({token: 'TOKEN'})
 
     expect(git(work, 'config', 'remote.origin.url')).toBe(remote)
-    expect(
-      fs.readFileSync(path.join(work, '.git/config'), 'utf8')
-    ).not.toContain(`url = ${authedUrl}`)
+    expect(config()).not.toContain('TOKEN')
+  })
+
+  test('the token is in no argument of git', async () => {
+    const calls = spyOnGit()
+
+    const {failed} = await runAction({token: 'TOKEN'})
+
+    expect(failed).toBe(false)
+    expect(calls()).toContain('push')
+    expect(calls()).not.toContain('TOKEN')
+    expect(calls()).not.toContain(
+      Buffer.from('x-access-token:TOKEN').toString('base64')
+    )
+  })
+
+  describe('a remote without URL', () => {
+    beforeEach(() => {
+      git(work, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/x/*')
+      git(work, 'config', '--unset', 'remote.origin.url')
+    })
+
+    test('is left without URL after a push', async () => {
+      const {failed} = await runAction({token: 'TOKEN'})
+
+      expect(failed).toBe(false)
+      expect(subjects()).toEqual(['update', 'seed'])
+      expect(config()).not.toContain('TOKEN')
+      expect(config()).not.toContain(`url = ${url}`)
+    })
+
+    test('is left as it is by a dry run', async () => {
+      const before = config()
+
+      const {failed} = await runAction({token: 'TOKEN', dry_run: 'true'})
+
+      expect(failed).toBe(false)
+      expect(config()).toBe(before)
+    })
+  })
+
+  test('the token works with a git that has no configuration in the environment', async () => {
+    git(
+      work,
+      'config',
+      `url.${remote}.insteadOf`,
+      'https://x-access-token:TOKEN@github.com/owner/repo.git'
+    )
+    spyOnGit(
+      '[ "$1" = --version ] && echo "git version 2.30.2" && exit 0\nunset GIT_CONFIG_COUNT'
+    )
+
+    const {failed} = await runAction({token: 'TOKEN'})
+
+    expect(failed).toBe(false)
+    expect(subjects()).toEqual(['update', 'seed'])
+    expect(git(work, 'config', 'remote.origin.url')).toBe(remote)
+  })
+
+  test('a server that asks for the token gets it', async () => {
+    const {server, authorizations} = await serveGit(root, 'TOKEN')
+    fs.mkdirSync(path.join(root, 'owner'))
+    fs.symlinkSync(remote, path.join(root, 'owner/repo.git'))
+    git(remote, 'config', 'http.receivepack', 'true')
+    env.GITHUB_SERVER_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    git(
+      work,
+      'config',
+      `http.${env.GITHUB_SERVER_URL}/.extraheader`,
+      'AUTHORIZATION: basic job-token'
+    )
+    try {
+      const {failed} = await runAction({token: 'TOKEN'})
+
+      expect(failed).toBe(false)
+      expect(subjects()).toEqual(['update', 'seed'])
+      expect(new Set(authorizations)).toEqual(
+        new Set([
+          `basic ${Buffer.from('x-access-token:TOKEN').toString('base64')}`
+        ])
+      )
+    } finally {
+      await new Promise(resolve => {
+        server.close(resolve)
+      })
+    }
   })
 })
 
@@ -325,7 +796,7 @@ describe('pull request', () => {
       work,
       'config',
       `url.${remote}.insteadOf`,
-      'https://x-access-token:TOKEN@github.com/owner/repo.git'
+      'https://x-access-token@github.com/owner/repo.git'
     )
     put('a.txt')
     requests = []
@@ -341,9 +812,11 @@ describe('pull request', () => {
           request.method === 'POST' && url.pathname.endsWith('/pulls')
         response.writeHead(isCreation ? 422 : 200)
         response.end(
-          isCreation
-            ? '{"errors": [{"message": "A pull request already exists for owner:auto."}]}'
-            : '[{"html_url": "https://pr/7", "number": 7}]'
+          url.pathname === '/repos/owner/repo'
+            ? '{"default_branch": "main"}'
+            : isCreation
+              ? '{"errors": [{"message": "A pull request already exists for owner:auto."}]}'
+              : '[{"html_url": "https://pr/7", "number": 7}]'
         )
       })
     })
@@ -372,6 +845,23 @@ describe('pull request', () => {
     ])
     expect(JSON.parse(requests[0].body)).toMatchObject({head: 'auto'})
     expect(requests[1].url.searchParams.get('head')).toBe('owner:auto')
+  })
+
+  test.each([
+    {pr_base_branch: 'main', branch: ''},
+    {pr_base_branch: 'refs/heads/main', branch: 'main'},
+    {pr_base_branch: '', branch: ''}
+  ])('publishes nothing when the head is the base (%j)', async branches => {
+    const {failed} = await runAction({
+      ...inputs,
+      create_branch: 'false',
+      ...branches
+    })
+
+    expect(failed).toBe(true)
+    expect(log).toContain('is the same as base branch')
+    expect(subjects()).toEqual(['seed'])
+    expect(requests.filter(r => r.method === 'POST')).toEqual([])
   })
 
   test('fails before pushing when the token is missing', async () => {
