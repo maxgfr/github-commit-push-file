@@ -25,14 +25,14 @@ importers:
         specifier: ^22.10.2
         version: 22.20.8
       '@typescript-eslint/eslint-plugin':
-        specifier: ^8.19.1
+        specifier: ^8.72.1
         version: 8.77.0(@typescript-eslint/parser@8.77.0(eslint@9.39.5)(typescript@5.9.3))(eslint@9.39.5)(typescript@5.9.3)
       '@typescript-eslint/parser':
-        specifier: ^8.19.1
+        specifier: ^8.72.1
         version: 8.77.0(eslint@9.39.5)(typescript@5.9.3)
       '@vercel/ncc':
-        specifier: ^0.44.1
-        version: 0.44.1
+        specifier: ^0.45.0
+        version: 0.45.1
       eslint:
         specifier: ^9.17.0
         version: 9.39.5
@@ -61,16 +61,16 @@ importers:
         specifier: ^15.2.11
         version: 15.5.2
       prettier:
-        specifier: ^3.4.2
+        specifier: ^3.9.10
         version: 3.10.3
       ts-jest:
-        specifier: ^29.2.5
+        specifier: ^29.4.15
         version: 29.4.15(@babel/core@7.29.21)(@jest/transform@29.7.0)(@jest/types@29.6.3)(babel-jest@29.7.0(@babel/core@7.29.21))(jest-util@29.7.0)(jest@29.7.0(@types/node@22.20.8))(typescript@5.9.3)
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
       typescript-eslint:
-        specifier: ^8.19.1
+        specifier: ^8.72.1
         version: 8.77.0(eslint@9.39.5)(typescript@5.9.3)
 
 packages:
@@ -548,8 +548,8 @@ packages:
     resolution: {integrity: sha512-e9PamQeZQ8a69fJwJ4jX18GIGFUgnax2uKBVWJlXznN7wJI8crevWDo3hKIDE5Yw9MAwlb7ICG/uV3DAq4EfsQ==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@vercel/ncc@0.44.1':
-    resolution: {integrity: sha512-cUjIE5P2YY1n+Kt9rFIazMMpGoPn1Fic04rOmTkElMkiDP5oszGfERMpo2shVkFKDL7rVppdM2pqJKC59shQWQ==}
+  '@vercel/ncc@0.45.1':
+    resolution: {integrity: sha512-hLLY3cTTbbTWDp2s358gihg7ALksYsd+CmwEC1vweK78kL4M30VZg5Uwqw9y0LwZmF0Awtbt/7ZQI54gWja9Ug==}
     hasBin: true
 
   acorn-jsx@5.3.2:
@@ -3040,7 +3040,7 @@ snapshots:
       '@typescript-eslint/types': 8.77.0
       eslint-visitor-keys: 5.0.1
 
-  '@vercel/ncc@0.44.1': {}
+  '@vercel/ncc@0.45.1': {}
 
   acorn-jsx@5.3.2(acorn@8.19.2):
     dependencies:
