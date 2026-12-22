@@ -566,8 +566,10 @@ jobs:
 
       - name: Verify lightweight tag
         run: |
-          git fetch --tags origin
-          if ! git tag -l | grep -q "test-light-${{ github.run_id }}"; then
+          # Read back from GitHub, this tag only: a release may move v0 meanwhile
+          TAG="test-light-${{ github.run_id }}"
+          git tag -d "$TAG"
+          if ! git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"; then
             echo "ERROR: Lightweight tag should exist"
             exit 1
           fi
@@ -588,12 +590,14 @@ jobs:
 
       - name: Verify annotated tag
         run: |
-          git fetch --tags origin
-          if ! git tag -l | grep -q "test-annotated-${{ github.run_id }}"; then
+          # Read back from GitHub, this tag only: a release may move v0 meanwhile
+          TAG="test-annotated-${{ github.run_id }}"
+          git tag -d "$TAG"
+          if ! git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"; then
             echo "ERROR: Annotated tag should exist"
             exit 1
           fi
-          TAG_MSG=$(git tag -l -n1 "test-annotated-${{ github.run_id }}")
+          TAG_MSG=$(git tag -l -n1 "$TAG")
           echo "Tag message: $TAG_MSG"
           if [[ "$TAG_MSG" != *"Test release"* ]]; then
             echo "ERROR: Annotated tag should have message"
