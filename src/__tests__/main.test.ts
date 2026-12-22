@@ -99,15 +99,12 @@ const mockExecDefault = (options?: {
 
 beforeEach(() => {
   jest.resetAllMocks()
-  process.env = {...savedEnv}
-  delete process.env.GITHUB_ACTOR
-  delete process.env.GITHUB_HEAD_REF
-  delete process.env.GITHUB_REF
-  delete process.env.GITHUB_REPOSITORY
-  delete process.env.GITHUB_SERVER_URL
-  delete process.env.GITHUB_API_URL
-  delete process.env.GIT_AUTHOR_DATE
-  delete process.env.GIT_COMMITTER_DATE
+  // Neither the workflow nor the git hook that runs the tests is their subject
+  process.env = Object.fromEntries(
+    Object.entries(savedEnv).filter(
+      ([name]) => !/^(GIT|GITHUB|INPUT)_/.test(name)
+    )
+  )
   global.fetch = jest.fn()
 })
 
