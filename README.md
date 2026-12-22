@@ -255,9 +255,11 @@ Push to a branch and automatically create a PR:
     token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+If a pull request is already open for the branch, the push updates it and `pr_url` / `pr_number` point to it.
+
 The head branch must be different from the base branch: the action fails before calling the GitHub API if they resolve to the same branch.
 
-> **Limitation:** cross-fork pull requests are not supported. The action always pushes to the repository it runs in (`GITHUB_REPOSITORY`) and passes the head as a bare branch name (no `owner:branch` prefix), so the head branch must live in the same repository as the base branch.
+> **Limitation:** cross-fork pull requests are not supported. The action always pushes to the repository it runs in (`GITHUB_REPOSITORY`) and passes the head as a bare branch name (no `owner:branch` prefix), so the head branch must live in the same repository as the base branch. On a pull request from a fork, set `branch`: without it, the action fails instead of pushing to a branch of this repository that has the same name as the branch of the fork.
 
 ### GPG Commit Signing
 
@@ -306,8 +308,8 @@ The head branch must be different from the base branch: the action fails before 
 | -------------------- | ------- | -------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `commit_message`     | string  | yes\*    | -                                       | The commit message. Supports [template variables](#template-variables). \*Not required if `commits` is provided. |
 | `commit_body`        | string  | no       | `''`                                    | Optional commit body (appended after a blank line). Supports template variables.                                 |
-| `files`              | string  | no       | `-A`                                    | Files to add (space-separated). Use `-A` for all files. Supports quoted paths and glob patterns.                 |
-| `branch`             | string  | no       | current branch                          | Target branch to push to.                                                                                        |
+| `files`              | string  | no       | `-A`                                    | Files to add (separated by spaces or line breaks). Use `-A` for all files of the repository, also with `work_dir`. Supports quoted paths and glob patterns. |
+| `branch`             | string  | no       | current branch                          | Target branch to push to. On a detached HEAD, defaults to the pull request branch, then to the ref of the event (on a tag event, the tag itself is moved). |
 | `author_name`        | string  | no       | `GITHUB_ACTOR`                          | The name of the commit author.                                                                                   |
 | `author_email`       | string  | no       | `GITHUB_ACTOR@users.noreply.github.com` | The email of the commit author.                                                                                  |
 | `sign_commit`        | boolean | no       | `false`                                 | Whether to sign the commit with GPG.                                                                             |
@@ -323,7 +325,7 @@ The head branch must be different from the base branch: the action fails before 
 | `create_branch`      | boolean | no       | `false`                                 | Create the target branch if it does not exist on the remote.                                                     |
 | `amend`              | boolean | no       | `false`                                 | Amend the last commit instead of creating a new one. Cannot be used with `commits`.                              |
 | `commit_timestamp`   | string  | no       | -                                       | Override commit date. Accepts any git-compatible date format (e.g. `2024-01-01T00:00:00Z`).                      |
-| `exclude_files`      | string  | no       | -                                       | Files/patterns to exclude from staging (space-separated). Applied after `git add`.                               |
+| `exclude_files`      | string  | no       | -                                       | Files/patterns to exclude from staging (separated by spaces or line breaks). Applied after `git add`. With `work_dir`, matched from that directory and from the repository root. |
 | `pathspec_from_file` | string  | no       | -                                       | Path to a file containing the list of files to add (one per line). Takes precedence over `files`.                |
 | `commits`            | string  | no       | -                                       | JSON array of commits to make: `[{message, files, body?}]`. Each commit must declare its own `files`.            |
 | `retry_on_conflict`  | boolean | no       | `false`                                 | Retry push with `pull --rebase` if it fails (only when `force_push` is `false`).                                 |
@@ -334,7 +336,7 @@ The head branch must be different from the base branch: the action fails before 
 | `pr_body`            | string  | no       | -                                       | Body for the pull request. Supports template variables.                                                          |
 | `pr_labels`          | string  | no       | -                                       | Comma-separated list of labels to add to the pull request.                                                       |
 | `pr_draft`           | boolean | no       | `false`                                 | Create the pull request as a draft.                                                                              |
-| `token`              | string  | no       | -                                       | GitHub token for authentication (used for push auth and PR creation).                                            |
+| `token`              | string  | no       | -                                       | GitHub token for authentication (used for push auth and PR creation). The push uses it instead of the credentials of `actions/checkout`. |
 
 ### Deprecated Inputs
 

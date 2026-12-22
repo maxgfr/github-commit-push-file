@@ -1,5 +1,6 @@
 import * as core from '@actions/core'
 import * as exec from '@actions/exec'
+import {randomUUID} from 'crypto'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -62,6 +63,7 @@ interface PerformCommitOptions {
   excludeFiles: string
   pathspecFromFile: string
   commitTimestamp: string
+  fromSubdirectory?: boolean
 }
 
 /**
@@ -98,14 +100,34 @@ const safeRmdirSync = (dirPath: string): void => {
   }
 }
 
-const safeMkdirSync = (dirPath: string, mode: number): void => {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, {mode, recursive: true})
+let stopToken = ''
+
+/**
+ * Turns workflow commands off: commit messages, file names and git output are
+ * logged as is, and a line such as "::set-output ...::" must stay plain text.
+ */
+const stopWorkflowCommands = (): void => {
+  stopToken = randomUUID()
+  core.info(`::stop-commands::${stopToken}`)
+}
+
+const resumeWorkflowCommands = (): void => {
+  if (stopToken) {
+    core.info(`::${stopToken}::`)
+    stopToken = ''
   }
 }
 
+/** Emits a warning annotation, also while workflow commands are off. */
+const warn = (message: string): void => {
+  const wasStopped = stopToken !== ''
+  resumeWorkflowCommands()
+  core.warning(message)
+  if (wasStopped) stopWorkflowCommands()
+}
+
 /**
- * Parses a space-separated file list with proper quote handling.
+ * Parses a file list separated by spaces or line breaks, with quote handling.
  * Tracks which character opened a quote so that e.g. an apostrophe
  * inside double quotes does not close the group.
  */
@@ -120,7 +142,7 @@ const parseFileList = (files: string): string[] => {
       quoteChar = char
     } else if (char === quoteChar) {
       quoteChar = null
-    } else if (char === ' ' && quoteChar === null) {
+    } else if (/\s/.test(char) && quoteChar === null) {
       if (current.length > 0) {
         fileList.push(current)
         current = ''
@@ -334,23 +356,31 @@ const setupGpg = async (
     keyFile = path.join(tmpDir, 'private.key')
     fs.writeFileSync(keyFile, gpgKey, {mode: 0o600})
 
-    const importArgs = ['--batch', '--yes', '--import', keyFile]
+    // The passphrase goes through stdin: arguments are logged and listed by ps
+    const passphraseArgs = [
+      '--batch',
+      '--yes',
+      '--pinentry-mode',
+      'loopback',
+      '--passphrase-fd',
+      '0'
+    ]
+    const passphraseOptions = {input: Buffer.from(`${gpgPassphrase}\n`)}
     if (gpgPassphrase) {
-      importArgs.splice(
-        2,
-        0,
-        '--pinentry-mode',
-        'loopback',
-        '--passphrase',
-        gpgPassphrase
+      await exec.exec(
+        'gpg',
+        [...passphraseArgs, '--import', keyFile],
+        passphraseOptions
       )
+    } else {
+      await exec.exec('gpg', ['--batch', '--yes', '--import', keyFile])
     }
-    await exec.exec('gpg', importArgs)
 
+    // Read the id from the key file: the keyring may hold other keys
     let gpgOutput = ''
     await exec.exec(
       'gpg',
-      ['--list-secret-keys', '--keyid-format', 'long', '--with-colons'],
+      ['--show-keys', '--keyid-format', 'long', '--with-colons', keyFile],
       {
         listeners: {
           stdout: (data: Buffer) => {
@@ -373,23 +403,27 @@ const setupGpg = async (
     await exec.exec('git', ['config', '--local', 'commit.gpgsign', 'true'])
 
     if (gpgPassphrase) {
-      const gpgConfDir = path.join(os.homedir(), '.gnupg')
-      safeMkdirSync(gpgConfDir, 0o700)
-
-      const agentConfPath = path.join(gpgConfDir, 'gpg-agent.conf')
-      const gpgConfPath = path.join(gpgConfDir, 'gpg.conf')
-
-      fs.writeFileSync(agentConfPath, 'allow-loopback-pinentry\n', {
-        mode: 0o600
-      })
-      fs.writeFileSync(gpgConfPath, 'use-agent\npinentry-mode loopback\n', {
-        mode: 0o600
-      })
-
+      // git has no terminal to ask for the passphrase: sign once with it, so
+      // that gpg-agent has the key unlocked when the commit is made
+      const probeFile = path.join(tmpDir, 'probe')
+      fs.writeFileSync(probeFile, '')
       try {
-        await exec.exec('gpgconf', ['--kill', 'gpg-agent'])
-      } catch {
-        // Ignore errors if gpg-agent is not running
+        await exec.exec(
+          'gpg',
+          [
+            ...passphraseArgs,
+            '--local-user',
+            keyId,
+            '--output',
+            `${probeFile}.sig`,
+            '--detach-sign',
+            probeFile
+          ],
+          passphraseOptions
+        )
+      } finally {
+        safeUnlinkSync(`${probeFile}.sig`)
+        safeUnlinkSync(probeFile)
       }
     }
 
@@ -407,7 +441,8 @@ const setupGpg = async (
 const hasChanges = async (
   files: string,
   excludeFiles?: string,
-  pathspecFromFile?: string
+  pathspecFromFile?: string,
+  fromSubdirectory = false
 ): Promise<boolean> => {
   // Stage files
   if (pathspecFromFile) {
@@ -428,9 +463,13 @@ const hasChanges = async (
     const patterns = parseFileList(excludeFiles)
     for (const pattern of patterns) {
       if (pattern.length > 0) {
-        await exec.exec('git', ['reset', 'HEAD', '--', pattern], {
-          ignoreReturnCode: true
-        })
+        // -A stages the whole repository, also from a subdirectory: apply the
+        // pattern from the root too
+        const pathspecs =
+          fromSubdirectory && !pattern.startsWith(':')
+            ? [pattern, `:/${pattern}`]
+            : [pattern]
+        await exec.exec('git', ['reset', 'HEAD', '--', ...pathspecs])
       }
     }
   }
@@ -443,11 +482,52 @@ const hasChanges = async (
 }
 
 /**
- * Resolves the target branch from inputs and environment variables.
+ * Reads the checked-out branch. Returns an empty string on a detached HEAD.
+ */
+const getCurrentBranch = async (): Promise<string> => {
+  let output = ''
+  await exec.exec('git', ['branch', '--show-current'], {
+    ignoreReturnCode: true,
+    silent: true,
+    listeners: {
+      stdout: (data: Buffer) => {
+        output += data.toString()
+      }
+    }
+  })
+  return output.trim()
+}
+
+/**
+ * Whether the event is a pull request whose branch lives in another
+ * repository: its name means nothing in this one.
+ */
+const isForkPullRequest = (): boolean => {
+  if (!process.env.GITHUB_EVENT_PATH) return false
+  try {
+    const event = JSON.parse(
+      fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf-8')
+    ) as {pull_request?: {head?: {repo?: {full_name?: string} | null}}}
+    const head = event.pull_request?.head
+    return (
+      head !== undefined &&
+      head.repo?.full_name !== process.env.GITHUB_REPOSITORY
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolves the target branch from the input, the checked-out branch and the
+ * environment variables.
  * Properly handles refs/heads/, refs/tags/, and unknown ref formats.
  */
-const resolveBranch = (inputBranch: string): string => {
-  if (inputBranch) return inputBranch
+const resolveBranch = (inputBranch: string, currentBranch = ''): string => {
+  if (inputBranch) return inputBranch.replace(/^refs\/heads\//, '')
+
+  // The event may run on another branch than the one that was checked out
+  if (currentBranch) return currentBranch
 
   if (process.env.GITHUB_HEAD_REF) {
     return process.env.GITHUB_HEAD_REF
@@ -479,33 +559,38 @@ const performCommit = async (
     amend,
     excludeFiles,
     pathspecFromFile,
-    commitTimestamp
+    commitTimestamp,
+    fromSubdirectory
   } = options
 
-  const changes = await hasChanges(files, excludeFiles, pathspecFromFile)
+  const changes = await hasChanges(
+    files,
+    excludeFiles,
+    pathspecFromFile,
+    fromSubdirectory
+  )
 
   if (!changes && !amend) {
     if (skipIfNoChanges) {
       core.info('No changes detected. Skipping commit.')
       return {committed: false, sha: '', changedFiles: []}
     } else {
-      core.warning('No changes detected, but proceeding anyway.')
+      warn('No changes detected, but proceeding anyway.')
     }
   }
 
   // Capture list of changed files before commit
   let changedFilesOutput = ''
-  await exec.exec('git', ['diff', '--cached', '--name-only'], {
+  // -z: without it git quotes and escapes non-ASCII names
+  await exec.exec('git', ['diff', '--cached', '--name-only', '-z'], {
+    silent: true,
     listeners: {
       stdout: (data: Buffer) => {
         changedFilesOutput += data.toString()
       }
     }
   })
-  const changedFiles = changedFilesOutput
-    .trim()
-    .split('\n')
-    .filter(f => f.length > 0)
+  const changedFiles = changedFilesOutput.split('\0').filter(f => f.length > 0)
 
   if (dryRun) {
     let stagedFiles = ''
@@ -566,7 +651,8 @@ const performCommit = async (
 
   if (amend && changedFiles.length === 0) {
     let amendedFilesOutput = ''
-    await exec.exec('git', ['show', '--name-only', '--format=', 'HEAD'], {
+    await exec.exec('git', ['show', '--name-only', '--format=', '-z', 'HEAD'], {
+      silent: true,
       listeners: {
         stdout: (data: Buffer) => {
           amendedFilesOutput += data.toString()
@@ -574,14 +660,81 @@ const performCommit = async (
       }
     })
     changedFiles.push(
-      ...amendedFilesOutput
-        .trim()
-        .split('\n')
-        .filter(f => f.length > 0)
+      ...amendedFilesOutput.split('\0').filter(f => f.length > 0)
     )
   }
 
   return {committed: true, sha: commitSha, changedFiles}
+}
+
+interface PullRequest {
+  html_url: string
+  number: number
+}
+
+const findOpenPullRequest = async (
+  apiUrl: string,
+  repository: string,
+  token: string,
+  head: string,
+  base: string
+): Promise<PullRequest | undefined> => {
+  const query = new URLSearchParams({
+    state: 'open',
+    head: `${repository.split('/')[0]}:${head}`,
+    base
+  })
+  const response = await fetch(
+    `${apiUrl}/repos/${repository}/pulls?${query.toString()}`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'github-commit-push-file'
+      }
+    }
+  )
+  if (!response.ok) return undefined
+  return ((await response.json()) as PullRequest[])[0]
+}
+
+/**
+ * Makes git ignore the credentials left by actions/checkout for this host:
+ * they are sent as a header that wins over the token of the remote URL.
+ */
+const ignoreCheckoutCredentials = (serverUrl: string): void => {
+  const count = parseInt(process.env.GIT_CONFIG_COUNT || '0', 10) || 0
+  process.env[`GIT_CONFIG_KEY_${count}`] = `http.${serverUrl}/.extraheader`
+  process.env[`GIT_CONFIG_VALUE_${count}`] = ''
+  process.env.GIT_CONFIG_COUNT = String(count + 1)
+}
+
+/**
+ * Lists the commits of this run that are on top of the fetched branch, after
+ * a rebase gave them new SHAs or dropped those already present upstream.
+ */
+const getRebasedShas = async (max: number): Promise<string[]> => {
+  let output = ''
+  await exec.exec('git', ['rev-list', '--reverse', 'FETCH_HEAD..HEAD'], {
+    silent: true,
+    listeners: {
+      stdout: (data: Buffer) => {
+        output += data.toString()
+      }
+    }
+  })
+  return output
+    .split('\n')
+    .filter(sha => sha.length > 0)
+    .slice(-max)
+}
+
+const setNoCommitOutputs = (): void => {
+  core.setOutput('committed', 'false')
+  core.setOutput('commit_sha', '')
+  core.setOutput('commit_shas', '[]')
+  core.setOutput('commit_url', '')
+  core.setOutput('changed_files', '[]')
 }
 
 const createPullRequest = async (
@@ -644,14 +797,25 @@ const createPullRequest = async (
     body: JSON.stringify(prPayload)
   })
 
-  if (!response.ok) {
+  let prData: PullRequest | undefined
+  if (response.ok) {
+    prData = (await response.json()) as PullRequest
+  } else {
     const errorData = await response.text()
-    throw new Error(`Failed to create PR: ${errorData}`)
-  }
-
-  const prData = (await response.json()) as {
-    html_url: string
-    number: number
+    if (response.status === 422 && errorData.includes('already exists')) {
+      // The push updated the pull request of an earlier run: report that one
+      prData = await findOpenPullRequest(
+        apiUrl,
+        repository,
+        token,
+        head,
+        prBase
+      )
+    }
+    if (!prData) {
+      throw new Error(`Failed to create PR: ${errorData}`)
+    }
+    core.info(`Pull request #${prData.number} is already open for ${head}`)
   }
 
   // Add labels if provided (PRs use the Issues API for labels)
@@ -680,8 +844,23 @@ const createPullRequest = async (
 }
 
 const run = async (): Promise<void> => {
+  let originalRemoteUrl = ''
   try {
     const inputs = getInputs()
+    for (const secret of [
+      inputs.token,
+      inputs.gpgPassphrase,
+      inputs.gpgPrivateKey
+    ]) {
+      if (secret) core.setSecret(secret)
+    }
+    if (inputs.createPr && !inputs.token) {
+      throw new Error('token is required when create_pr is enabled')
+    }
+    if (inputs.branch.startsWith('-')) {
+      throw new Error(`Invalid branch name: ${inputs.branch}`)
+    }
+    stopWorkflowCommands()
 
     core.info(`Author: ${inputs.authorName} <${inputs.authorEmail}>`)
 
@@ -709,10 +888,24 @@ const run = async (): Promise<void> => {
 
     // Configure token-based authentication if provided
     if (inputs.token) {
-      core.setSecret(inputs.token)
       const repository = process.env.GITHUB_REPOSITORY || ''
       const serverUrl = process.env.GITHUB_SERVER_URL || 'https://github.com'
       const host = new URL(serverUrl).host
+      ignoreCheckoutCredentials(serverUrl)
+      await exec.exec(
+        'git',
+        ['config', '--local', '--get', 'remote.origin.url'],
+        {
+          ignoreReturnCode: true,
+          silent: true,
+          listeners: {
+            stdout: (data: Buffer) => {
+              originalRemoteUrl += data.toString()
+            }
+          }
+        }
+      )
+      originalRemoteUrl = originalRemoteUrl.trim()
       await exec.exec(
         'git',
         [
@@ -736,7 +929,8 @@ const run = async (): Promise<void> => {
       core.info('GPG signing enabled')
     }
 
-    const targetBranch = resolveBranch(inputs.branch)
+    const currentBranch = inputs.branch ? '' : await getCurrentBranch()
+    const targetBranch = resolveBranch(inputs.branch, currentBranch)
 
     // Build commit options shared across single/multi mode
     const baseCommitOpts = {
@@ -747,12 +941,13 @@ const run = async (): Promise<void> => {
       amend: inputs.amend,
       excludeFiles: inputs.excludeFiles,
       pathspecFromFile: inputs.pathspecFromFile,
-      commitTimestamp: inputs.commitTimestamp
+      commitTimestamp: inputs.commitTimestamp,
+      fromSubdirectory: inputs.workDir !== undefined
     }
 
     // Perform commits
     let lastResult: CommitResult = {committed: false, sha: '', changedFiles: []}
-    const allShas: string[] = []
+    let allShas: string[] = []
     const allChangedFiles: string[] = []
 
     if (inputs.commits.length > 0) {
@@ -795,23 +990,27 @@ const run = async (): Promise<void> => {
     // Dry run: skip push, tag, PR
     if (inputs.dryRun) {
       core.info('[DRY RUN] Skipping push, tag, and PR creation.')
-      core.setOutput('committed', 'false')
-      core.setOutput('commit_sha', '')
-      core.setOutput('commit_shas', '[]')
-      core.setOutput('commit_url', '')
-      core.setOutput('changed_files', '[]')
+      setNoCommitOutputs()
       return
     }
 
     // Nothing committed: skip push, tag, PR
     if (allShas.length === 0) {
       core.info('No commits were made.')
-      core.setOutput('committed', 'false')
-      core.setOutput('commit_sha', '')
-      core.setOutput('commit_shas', '[]')
-      core.setOutput('commit_url', '')
-      core.setOutput('changed_files', '[]')
+      setNoCommitOutputs()
       return
+    }
+
+    if (
+      !inputs.branch &&
+      !currentBranch &&
+      targetBranch === process.env.GITHUB_HEAD_REF &&
+      isForkPullRequest()
+    ) {
+      throw new Error(
+        `Cannot push: "${targetBranch}" is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}. ` +
+          'Use the "branch" input to push to a branch of this repository.'
+      )
     }
 
     // Push (with optional retry on conflict)
@@ -821,11 +1020,7 @@ const run = async (): Promise<void> => {
       pushArgs.push('-f')
     }
     if (inputs.createBranch) {
-      // Strip existing refs/heads/ prefix to avoid double-prefixing
-      const cleanBranch = targetBranch.startsWith('refs/heads/')
-        ? targetBranch.replace('refs/heads/', '')
-        : targetBranch
-      pushArgs.push('-u', 'origin', `HEAD:refs/heads/${cleanBranch}`)
+      pushArgs.push('-u', 'origin', `HEAD:refs/heads/${targetBranch}`)
     } else {
       pushArgs.push('-u', 'origin', `HEAD:${targetBranch}`)
     }
@@ -843,12 +1038,13 @@ const run = async (): Promise<void> => {
           break
         }
         if (attempt < maxAttempts) {
-          core.warning(
+          warn(
             `Push failed (attempt ${attempt}/${maxAttempts}), pulling with rebase and retrying...`
           )
           const rebaseExit = await exec.exec(
             'git',
-            ['pull', '--rebase', 'origin', targetBranch],
+            // --autostash: files left out of the commit may be modified
+            ['pull', '--rebase', '--autostash', 'origin', targetBranch],
             {ignoreReturnCode: true}
           )
           if (rebaseExit !== 0) {
@@ -859,6 +1055,7 @@ const run = async (): Promise<void> => {
               'Push failed: rebase conflict encountered during retry. Manual intervention required.'
             )
           }
+          allShas = await getRebasedShas(allShas.length)
         }
       }
       if (!pushSuccess) {
@@ -868,18 +1065,10 @@ const run = async (): Promise<void> => {
       await exec.exec('git', pushArgs)
     }
 
-    // Tag
-    if (inputs.tag) {
-      core.info(`Creating tag: ${inputs.tag}`)
-      const tagArgs = ['tag']
-      if (inputs.tagMessage) {
-        tagArgs.push('-a', inputs.tag, '-m', inputs.tagMessage)
-      } else {
-        tagArgs.push(inputs.tag)
-      }
-      await exec.exec('git', tagArgs)
-      await exec.exec('git', ['push', 'origin', inputs.tag])
-      core.info(`Tag ${inputs.tag} pushed`)
+    if (allShas.length === 0) {
+      core.info('The remote branch already had these changes.')
+      setNoCommitOutputs()
+      return
     }
 
     // Set outputs
@@ -896,12 +1085,23 @@ const run = async (): Promise<void> => {
     core.setOutput('commit_url', commitUrl)
     core.setOutput('changed_files', JSON.stringify(uniqueChangedFiles))
 
+    // Tag
+    if (inputs.tag) {
+      core.info(`Creating tag: ${inputs.tag}`)
+      const tagArgs = ['tag']
+      if (inputs.tagMessage) {
+        tagArgs.push('-a', inputs.tag, '-m', inputs.tagMessage)
+      } else {
+        tagArgs.push(inputs.tag)
+      }
+      await exec.exec('git', tagArgs)
+      await exec.exec('git', ['push', 'origin', `refs/tags/${inputs.tag}`])
+      core.info(`Tag ${inputs.tag} pushed`)
+    }
+
     // Create PR if requested
     let prUrl = ''
     if (inputs.createPr) {
-      if (!inputs.token) {
-        throw new Error('token is required when create_pr is enabled')
-      }
       // HEAD now points to the pushed commit
       const prTemplateVars = buildTemplateVars(targetBranch, await getHeadSha())
       const prTitle = expandTemplateVars(
@@ -963,7 +1163,18 @@ const run = async (): Promise<void> => {
     core.info('Successfully committed and pushed')
   } catch (e: unknown) {
     const error = e as Error
+    resumeWorkflowCommands()
     core.setFailed(error.message)
+  } finally {
+    resumeWorkflowCommands()
+    if (originalRemoteUrl) {
+      // Do not leave the token in .git/config
+      await exec.exec(
+        'git',
+        ['remote', 'set-url', 'origin', originalRemoteUrl],
+        {ignoreReturnCode: true, silent: true}
+      )
+    }
   }
 }
 

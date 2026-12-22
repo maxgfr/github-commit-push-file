@@ -23,7 +23,7 @@ inputs:
 
   files:
     required: false
-    description: Files to add (space-separated, supports quoted paths and glob patterns). Defaults to all files (-A)
+    description: Files to add (separated by spaces or line breaks, supports quoted paths and glob patterns). Defaults to all files (-A)
     default: '-A'
 
   branch:
@@ -152,7 +152,7 @@ inputs:
 
   exclude_files:
     required: false
-    description: Files/patterns to exclude from staging (space-separated, supports quoted paths). Applied after git add.
+    description: Files/patterns to exclude from staging (separated by spaces or line breaks, supports quoted paths). Applied after git add.
     default: ''
 
   pathspec_from_file:

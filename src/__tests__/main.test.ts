@@ -77,7 +77,9 @@ const mockExecDefault = (options?: {
         }
         if (args?.[1] === '--cached' && args?.[2] === '--name-only') {
           if (opts?.listeners?.stdout && changedFiles) {
-            opts.listeners.stdout(Buffer.from(changedFiles))
+            opts.listeners.stdout(
+              Buffer.from(changedFiles.replace(/\n/g, '\0'))
+            )
           }
           return 0
         }
@@ -840,7 +842,7 @@ describe('run', () => {
       // Real fs ops are safe (temp dirs). Only exec is mocked.
       mockExecFn.mockImplementation(
         async (cmd: string, args?: string[], opts?: any): Promise<number> => {
-          if (cmd === 'gpg' && args?.[0] === '--list-secret-keys') {
+          if (cmd === 'gpg' && args?.[0] === '--show-keys') {
             opts?.listeners?.stdout?.(
               Buffer.from('sec:u:4096:1:ABCDEF1234567890:1234567890:::\n')
             )
@@ -858,7 +860,7 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
@@ -1283,7 +1285,7 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
@@ -1467,7 +1469,7 @@ describe('run', () => {
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'show') {
-            opts?.listeners?.stdout?.(Buffer.from('a.txt\nb.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('a.txt\0b.txt\0'))
             return 0
           }
           return 0
@@ -1478,7 +1480,13 @@ describe('run', () => {
       const showCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'show'
       )
-      expect(showCall![1]).toEqual(['show', '--name-only', '--format=', 'HEAD'])
+      expect(showCall![1]).toEqual([
+        'show',
+        '--name-only',
+        '--format=',
+        '-z',
+        'HEAD'
+      ])
       expect(mockSetOutput).toHaveBeenCalledWith('committed', 'true')
       expect(mockSetOutput).toHaveBeenCalledWith(
         'changed_files',
@@ -1670,7 +1678,7 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
@@ -1680,6 +1688,9 @@ describe('run', () => {
           if (cmd === 'git' && args?.[0] === 'push') {
             pushCount++
             return pushCount <= 1 ? 1 : 0
+          }
+          if (cmd === 'git' && args?.[0] === 'rev-list') {
+            opts?.listeners?.stdout?.(Buffer.from('sha2\n'))
           }
           return 0
         }
@@ -1701,6 +1712,7 @@ describe('run', () => {
       expect(pullCall![1]).toContain('--rebase')
 
       expect(mockSetOutput).toHaveBeenCalledWith('committed', 'true')
+      expect(mockSetOutput).toHaveBeenCalledWith('commit_sha', 'sha2')
     })
 
     test('fails after max retries', async () => {
