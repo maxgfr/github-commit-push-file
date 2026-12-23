@@ -458,7 +458,12 @@ const withTemporaryIndex = async (selection, operation) => {
     try {
         const copy = path.join(directory, 'index');
         if (fs.existsSync(index) && (hasHead || !selection)) {
+            // With the date of the original: git trusts what it knows of a file unless
+            // the file is as recent as the index, and would miss a file changed in the
+            // same second as the checkout
+            const { atime, mtime } = fs.statSync(index);
             fs.copyFileSync(index, copy);
+            fs.utimesSync(copy, atime, mtime);
         }
         process.env.GIT_INDEX_FILE = copy;
         if (selection && hasHead && !isMerging) {
