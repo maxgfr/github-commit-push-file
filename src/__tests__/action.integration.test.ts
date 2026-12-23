@@ -310,6 +310,22 @@ describe('staging', () => {
       )
     })
 
+    test('takes a file changed in the same second as the checkout', async () => {
+      // Same size, same date as the index: only the contents tell
+      const second = new Date('2026-01-01T00:00:00Z')
+      const file = path.join(work, 'seed.txt')
+      git(work, 'config', 'core.trustctime', 'false')
+      fs.utimesSync(file, second, second)
+      git(work, 'update-index', '--refresh')
+      fs.utimesSync(path.join(work, '.git/index'), second, second)
+      put('seed.txt', fs.readFileSync(file, 'utf8').toUpperCase())
+      fs.utimesSync(file, second, second)
+
+      const {outputs} = await runAction({files: 'seed.txt'})
+      expect(outputs.committed).toBe('true')
+      expect(committedFiles()).toEqual(['seed.txt'])
+    })
+
     test('still commits everything with -A', async () => {
       await runAction({files: ' -A\n'})
 
