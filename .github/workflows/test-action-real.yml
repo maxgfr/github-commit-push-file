@@ -7,15 +7,18 @@ on:
       - main
   workflow_dispatch:
 
+# The tests push real branches; the jobs that do not push, or that also open a
+# pull request, set their own permissions.
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   # Unit tests
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -74,6 +77,8 @@ jobs:
   test-skip-no-changes:
     name: Test Skip When No Changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -517,6 +522,8 @@ jobs:
   test-dry-run:
     name: Test Dry Run
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -886,6 +893,9 @@ jobs:
   test-create-pr:
     name: Test Create PR
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -1037,6 +1047,7 @@ jobs:
   test-summary:
     name: Test Summary
     runs-on: ubuntu-latest
+    permissions: {}
     needs:
       [
         unit-tests,
