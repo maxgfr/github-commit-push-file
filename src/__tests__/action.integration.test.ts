@@ -784,6 +784,42 @@ describe('credentials', () => {
     expect(git(work, 'config', 'remote.origin.url')).toBe(remote)
   })
 
+  describe('a checkout of another repository', () => {
+    test.each([
+      'https://github.com/owner/other',
+      'https://github.com/owner/other.git',
+      'git@github.com:owner/other.git'
+    ])('is not force pushed over this one: %s', async origin => {
+      git(work, 'config', 'remote.origin.url', origin)
+
+      const {failed} = await runAction({token: 'TOKEN'})
+
+      expect(failed).toBe(true)
+      expect(log).toContain('is a checkout of owner/other')
+      expect(git(remote, 'log', '--format=%s', 'main')).toBe('seed')
+      expect(git(work, 'log', '--format=%s')).toBe('seed')
+      expect(git(work, 'config', 'remote.origin.url')).toBe(origin)
+    })
+
+    test('can be published here without force', async () => {
+      git(work, 'config', 'remote.origin.url', 'https://github.com/owner/other')
+
+      const {failed} = await runAction({token: 'TOKEN', force_push: 'false'})
+
+      expect(failed).toBe(false)
+      expect(subjects()).toEqual(['update', 'seed'])
+    })
+
+    test('is not mistaken for this one because of the case', async () => {
+      git(work, 'config', 'remote.origin.url', 'https://github.com/Owner/Repo')
+
+      const {failed} = await runAction({token: 'TOKEN'})
+
+      expect(failed).toBe(false)
+      expect(subjects()).toEqual(['update', 'seed'])
+    })
+  })
+
   test('a server that asks for the token gets it', async () => {
     const {server, authorizations} = await serveGit(root, 'TOKEN')
     fs.mkdirSync(path.join(root, 'owner'))

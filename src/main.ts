@@ -873,6 +873,30 @@ const addGitConfig = (key: string, value: string): void => {
 }
 
 /**
+ * Refuses to replace a branch of this repository by the one of another. The
+ * token always pushes to GITHUB_REPOSITORY, also when `work_dir` is a checkout
+ * of something else.
+ */
+const refuseForcePushFromElsewhere = async (): Promise<void> => {
+  const repository = getRepository()
+  const {stdout} = await readGit(
+    ['config', '--local', '--get', 'remote.origin.url'],
+    {ignoreReturnCode: true}
+  )
+  // https://host/owner/repo.git, ssh://git@host/owner/repo or git@host:owner/repo
+  const origin =
+    /^(?:\w+:\/\/[^/]+\/|[^/:]+:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(
+      stdout.trim()
+    )?.[1]
+  if (origin && origin.toLowerCase() !== repository.toLowerCase()) {
+    throw new Error(
+      `Cannot force push with "token": ${process.cwd()} is a checkout of ${origin}, and the token pushes to ${repository}. ` +
+        `To push to ${origin}, give the token to actions/checkout instead. To push it to ${repository}, set force_push to false.`
+    )
+  }
+}
+
+/**
  * Makes git push to the repository with the token, and returns the function
  * that puts the remote back as it was.
  *
@@ -1180,6 +1204,8 @@ const run = async (): Promise<void> => {
 
     // A dry run commits and pushes nothing: it needs none of these settings
     if (!inputs.dryRun) {
+      if (inputs.token && inputs.forcePush) await refuseForcePushFromElsewhere()
+
       // Configure git user with --local to avoid polluting shared runners
       await exec.exec('git', [
         'config',
