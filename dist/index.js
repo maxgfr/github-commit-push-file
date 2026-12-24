@@ -136,7 +136,10 @@ const parseFileList = (files) => {
     let quoteChar = null;
     for (let i = 0; i < files.length; i++) {
         const char = files[i];
-        if ((char === '"' || char === "'") && quoteChar === null) {
+        if ((char === '"' || char === "'") &&
+            quoteChar === null &&
+            // In a name, and never closed: a character of the name, as in don't.txt
+            (current === '' || files.includes(char, i + 1))) {
             quoteChar = char;
         }
         else if (char === quoteChar) {
@@ -500,7 +503,9 @@ const updateIndexFromCommit = async (parent) => {
 /**
  * Reads the checked-out branch. Returns an empty string on a detached HEAD.
  */
-const getCurrentBranch = async () => (await readGit(['branch', '--show-current'], { ignoreReturnCode: true })).stdout.trim();
+const getCurrentBranch = async () => 
+// Not trim(): the name of a branch can end with a nonbreaking space
+(await readGit(['branch', '--show-current'], { ignoreReturnCode: true })).stdout.replace(/\r?\n$/, '');
 /**
  * Refuses to push when the event is a pull request whose branch lives in
  * another repository: its name means nothing in this one, and the code of the

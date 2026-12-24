@@ -180,6 +180,17 @@ afterEach(() => {
   fs.rmSync(root, {recursive: true, force: true})
 })
 
+test('pushes to the checked-out branch, not to one that looks the same', async () => {
+  git(work, 'checkout', '-q', '-b', 'main\u00a0')
+  put('a.txt')
+
+  const {failed} = await runAction({})
+
+  expect(failed).toBe(false)
+  expect(subjects('refs/heads/main')).toEqual(['seed'])
+  expect(subjects('refs/heads/main\u00a0')).toEqual(['update', 'seed'])
+})
+
 describe('staging', () => {
   test('accepts one file per line', async () => {
     put('a.txt')
@@ -222,6 +233,14 @@ describe('staging', () => {
 
     await runAction({files: `${names.join('\n')}\n`})
     expect(committedFiles().sort()).toEqual([...names].sort())
+  })
+
+  test('excludes a name with an apostrophe', async () => {
+    for (const name of ["don't-commit.txt", '.env', 'a.txt']) put(name)
+
+    await runAction({exclude_files: "don't-commit.txt .env"})
+
+    expect(committedFiles()).toEqual(['a.txt'])
   })
 
   describe('of selected files', () => {
