@@ -328,7 +328,7 @@ Pass the outputs through `env`, as above: a file name can contain quotes, and `$
 | `force_push`         | boolean | no       | `true`                                  | Whether to force push.                                                                                           |
 | `skip_if_no_changes` | boolean | no       | `true`                                  | Skip commit and push if there are no changes.                                                                    |
 | `skip_hooks`         | boolean | no       | `true`                                  | Whether to skip git hooks (`--no-verify`) on commit.                                                             |
-| `work_dir`           | string  | no       | repository root                         | Working directory to execute git commands in.                                                                    |
+| `work_dir`           | string  | no       | repository root                         | Working directory to execute git commands in. A checkout of another repository is pushed to that one, without `token`.                                                                  |
 | `dry_run`            | boolean | no       | `false`                                 | Show what would be committed without actually committing or pushing.                                             |
 | `tag`                | string  | no       | -                                       | Optional tag to create on the commit.                                                                            |
 | `tag_message`        | string  | no       | -                                       | Message for annotated tag (if empty, creates a lightweight tag).                                                 |
@@ -346,7 +346,7 @@ Pass the outputs through `env`, as above: a file name can contain quotes, and `$
 | `pr_body`            | string  | no       | -                                       | Body for the pull request. Supports template variables.                                                          |
 | `pr_labels`          | string  | no       | -                                       | Comma-separated list of labels to add to the pull request.                                                       |
 | `pr_draft`           | boolean | no       | `false`                                 | Create the pull request as a draft.                                                                              |
-| `token`              | string  | no       | -                                       | GitHub token for authentication (used for push auth and PR creation). The push uses it instead of the credentials of `actions/checkout`. |
+| `token`              | string  | no       | -                                       | GitHub token for authentication (used for push auth and PR creation). The push uses it instead of the credentials of `actions/checkout`. It pushes to the repository of the workflow: a force push from a checkout of another one is refused. |
 
 Boolean inputs accept `true`, `True`, `TRUE`, `false`, `False` and `FALSE`. Anything else stops the action before it does anything. An empty value, which is what an expression without value gives, means `true` for `skip_hooks` and `false` for the others.
 
