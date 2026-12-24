@@ -224,6 +224,14 @@ describe('staging', () => {
     expect(committedFiles().sort()).toEqual([...names].sort())
   })
 
+  test('excludes a name with an apostrophe', async () => {
+    for (const name of ["don't-commit.txt", '.env', 'a.txt']) put(name)
+
+    await runAction({exclude_files: "don't-commit.txt .env"})
+
+    expect(committedFiles()).toEqual(['a.txt'])
+  })
+
   describe('of selected files', () => {
     const staged = (): string[] =>
       git(work, 'diff', '--cached', '--name-only').split('\n').filter(Boolean)

@@ -136,7 +136,10 @@ const parseFileList = (files) => {
     let quoteChar = null;
     for (let i = 0; i < files.length; i++) {
         const char = files[i];
-        if ((char === '"' || char === "'") && quoteChar === null) {
+        if ((char === '"' || char === "'") &&
+            quoteChar === null &&
+            // In a name, and never closed: a character of the name, as in don't.txt
+            (current === '' || files.includes(char, i + 1))) {
             quoteChar = char;
         }
         else if (char === quoteChar) {
