@@ -610,9 +610,10 @@ const updateIndexFromCommit = async (parent: string): Promise<void> => {
  * Reads the checked-out branch. Returns an empty string on a detached HEAD.
  */
 const getCurrentBranch = async (): Promise<string> =>
+  // Not trim(): the name of a branch can end with a nonbreaking space
   (
     await readGit(['branch', '--show-current'], {ignoreReturnCode: true})
-  ).stdout.trim()
+  ).stdout.replace(/\r?\n$/, '')
 
 /**
  * Refuses to push when the event is a pull request whose branch lives in
